@@ -1,0 +1,117 @@
+name: "TON Pages Deploy"
+description: "Pack a static site into a deterministic TON Storage bag, pin across providers, and build .ton DNS update payloads"
+
+inputs:
+  dir:
+    description: "Static site build directory to pack and deploy"
+    required: true
+  domain:
+    description: "Target .ton domain (for example myapp.ton)"
+    required: true
+  providers:
+    description: "Comma-separated TON Storage provider HTTP endpoints"
+    required: false
+    default: ""
+  replicas:
+    description: "Minimum independent storage provider replicas"
+    required: false
+    default: "2"
+  spa:
+    description: "Enable SPA fallback routing to index.html (true/false)"
+    required: false
+    default: "false"
+  verify-url:
+    description: "Optional gateway URL for post-deploy reachability check"
+    required: false
+    default: ""
+  dry-run:
+    description: "Pack and select providers without uploading or writing history (true/false)"
+    required: false
+    default: "false"
+  go-version:
+    description: "Go version used to build ton-pages"
+    required: false
+    default: "1.22"
+
+outputs:
+  bag-id:
+    description: "Deterministic 256-bit TON Storage bagId"
+    value: ${{ steps.deploy.outputs.bag-id }}
+  release-id:
+    description: "Recorded release identifier (empty on dry-run)"
+    value: ${{ steps.deploy.outputs.release-id }}
+  pinned-providers:
+    description: "Comma-separated list of pinned storage provider URLs"
+    value: ${{ steps.deploy.outputs.pinned-providers }}
+  dns-link:
+    description: "ton://transfer deep link for updating the .ton DNS storage record"
+    value: ${{ steps.deploy.outputs.dns-link }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ inputs.go-version }}
+
+    - name: Build ton-pages CLI
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        (cd "$ACTION_PATH" && go build -o "$RUNNER_TEMP_DIR/ton-pages" ./cmd/ton-pages)
+
+    - name: Deploy static site to TON
+      id: deploy
+      shell: bash
+      env:
+        BIN_PATH: ${{ runner.temp }}/ton-pages
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_DOMAIN: ${{ inputs.domain }}
+        INPUT_PROVIDERS: ${{ inputs.providers }}
+        INPUT_REPLICAS: ${{ inputs.replicas }}
+        INPUT_SPA: ${{ inputs.spa }}
+        INPUT_VERIFY_URL: ${{ inputs.verify-url }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        args=(deploy --dir "$INPUT_DIR" --domain "$INPUT_DOMAIN" --replicas "$INPUT_REPLICAS" --json)
+        if [ -n "$INPUT_PROVIDERS" ]; then
+          args+=(--providers "$INPUT_PROVIDERS")
+        fi
+        if [ "$INPUT_SPA" = "true" ]; then
+          args+=(--spa)
+        fi
+        if [ -n "$INPUT_VERIFY_URL" ]; then
+          args+=(--verify-url "$INPUT_VERIFY_URL")
+        fi
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
+          args+=(--dry-run)
+        fi
+
+        out_file="${RUNNER_TEMP}/ton-pages-deploy.json"
+        "$BIN_PATH" "${args[@]}" > "$out_file"
+
+        bag_id="$(jq -r '.bag_id // ""' "$out_file")"
+        release_id="$(jq -r '.release_id // ""' "$out_file")"
+        pinned="$(jq -r '(.pinned_providers // []) | join(",")' "$out_file")"
+        dns_link="$(jq -r '.dns_link // ""' "$out_file")"
+
+        {
+          echo "bag-id=${bag_id}"
+          echo "release-id=${release_id}"
+          echo "pinned-providers=${pinned}"
+          echo "dns-link=${dns_link}"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          echo "### TON Pages Deploy"
+          echo ""
+          echo "- **Domain:** \`${INPUT_DOMAIN}\`"
+          echo "- **Bag ID:** \`${bag_id}\`"
+          echo "- **Release ID:** \`${release_id:-dry-run}\`"
+          echo "- **Pinned Providers:** \`${pinned:-none}\`"
+        } >> "$GITHUB_STEP_SUMMARY"

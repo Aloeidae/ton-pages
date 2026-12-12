@@ -1,0 +1,6 @@
+/ton-pages
+*.exe
+.ton-pages/
+*.test
+*.out
+coverage.txt
