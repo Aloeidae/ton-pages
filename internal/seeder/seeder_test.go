@@ -311,3 +311,28 @@ func TestDefaultHTTPProviderSyncTransition(t *testing.T) {
 		t.Fatalf("unexpected HTTP sync result: %+v", res)
 	}
 }
+
+func TestResolvePublicIP(t *testing.T) {
+	ip, err := ResolvePublicIP(":0", "203.0.113.10")
+	if err != nil || ip == nil || ip.String() != "203.0.113.10" {
+		t.Fatalf("expected explicit public IP, got ip=%v err=%v", ip, err)
+	}
+	ip, err = ResolvePublicIP("203.0.113.20:3333", "")
+	if err != nil || ip == nil || ip.String() != "203.0.113.20" {
+		t.Fatalf("expected listen public IP, got ip=%v err=%v", ip, err)
+	}
+	ip, err = ResolvePublicIP(":0", "")
+	if err != nil || ip != nil {
+		t.Fatalf("expected nil public IP for :0 (NAT outbound), got ip=%v err=%v", ip, err)
+	}
+	ip, err = ResolvePublicIP("127.0.0.1:3333", "")
+	if err != nil || ip != nil {
+		t.Fatalf("expected nil public IP for loopback, got ip=%v err=%v", ip, err)
+	}
+	if _, err := ResolvePublicIP(":0", "not-an-ip"); err == nil {
+		t.Fatalf("expected error for invalid --public-ip")
+	}
+	if _, err := ResolvePublicIP(":0", "0.0.0.0"); err == nil {
+		t.Fatalf("expected error for unspecified --public-ip")
+	}
+}

@@ -20,8 +20,16 @@ Built on `github.com/xssnick/tonutils-go`, `github.com/xssnick/tonutils-storage`
 The fastest way to publish a static site to a `.ton` domain is the one-command wizard (packs your build, discovers mainnet TON Storage providers, starts an ephemeral ADNL/DHT seeder, and opens a local browser page for 1-tap TonConnect approval and live sync tracking):
 
 ```bash
+go install github.com/Aloeidae/ton-pages/cmd/ton-pages@v0.3.0
+# Or build from source:
 go build -o ton-pages ./cmd/ton-pages
-./ton-pages publish ./site myapp.ton
+
+# Optional: scaffold a Tonnet-ready site and audit for external CDN/tracker URLs
+./ton-pages init ./my-site --template landing
+./ton-pages audit ./my-site
+
+# Publish in one command (audit -> pack -> discover providers -> seed -> 1-tap TonConnect)
+./ton-pages publish ./my-site myapp.ton
 ```
 
 Or run each step individually for CI/CD and scripted pipelines:
@@ -92,9 +100,10 @@ Or run each step individually for CI/CD and scripted pipelines:
 
 ./ton-pages verify --domain myapp.ton --gateway https://gateway.example.ton --expected-bag <bagId>
 
-# 8. Inspect history, roll back, or check lease health in CI
+# 8. Inspect history, roll back, or check live domain + lease health
 ./ton-pages history --domain myapp.ton
 ./ton-pages rollback --domain myapp.ton
+./ton-pages status myapp.ton --global-config https://ton-blockchain.github.io/global.config.json
 ./ton-pages status --state .ton-pages/state.json --min-replicas 2 --renew-before 72h
 ```
 
@@ -109,7 +118,7 @@ Or run each step individually for CI/CD and scripted pipelines:
 
 ## GitHub Action
 
-Drop `Aloeidae/ton-pages@v0.2.0` into a workflow after building your frontend. When pinned to a `v*` release tag, the action downloads the prebuilt release binary (verified against `checksums.txt`) and falls back to building from source with Go if no matching release asset exists.
+Drop `Aloeidae/ton-pages@v0.3.0` into a workflow after building your frontend. When pinned to a `v*` release tag, the action downloads the prebuilt release binary (strictly verified against `checksums.txt`) and falls back to building from source with Go if checksum verification or download fails.
 
 ```yaml
 name: Deploy to TON Sites
@@ -122,19 +131,21 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: npm ci && npm run build
 
       - name: Deploy static site
         id: ton
-        uses: Aloeidae/ton-pages@v0.2.0
+        uses: Aloeidae/ton-pages@v0.3.0
         with:
           dir: ./dist
           domain: myapp.ton
-          providers: ${{ secrets.TON_STORAGE_PROVIDERS }}
+          providers: auto
           owner-address: ${{ secrets.TON_OWNER_ADDRESS }}
-          replicas: "2"
+          replicas: "3"
+          lease-days: "30"
           spa: "true"
+          audit: "true"
           global-config: https://ton-blockchain.github.io/global.config.json
 
       - name: Print deployment outputs
@@ -153,9 +164,12 @@ jobs:
 | :--- | :--- | :--- | :--- |
 | Input | `dir` | required | Static site build directory to pack and deploy |
 | Input | `domain` | required | Target `.ton` domain name |
-| Input | `providers` | `""` | Comma-separated TON Storage provider keys or HTTP gateway URLs |
+| Input | `providers` | `""` | Comma-separated TON Storage provider keys, HTTP gateway URLs, or `auto` |
 | Input | `owner-address` | `""` | TON wallet address owning the Storage V1 contract (native provider mode) |
 | Input | `replicas` | `"2"` | Minimum independent storage replicas |
+| Input | `lease-days` | `"30"` | Storage Contract V1 lease duration in days |
+| Input | `dns-address` | `""` | Optional explicit `.ton` DNS NFT contract address |
+| Input | `audit` | `"false"` | Run `ton-pages audit` before packing |
 | Input | `spa` | `"false"` | Enable SPA fallback to `index.html` |
 | Input | `verify-url` | `""` | Optional HTTP gateway URL for post-deploy check |
 | Input | `global-config` | `""` | Optional TON `global.config.json` URL or file path |
@@ -174,10 +188,12 @@ jobs:
 
 | Command | Key Flags | Behavior |
 | :--- | :--- | :--- |
-| `publish` | `<dir> <domain.ton>`, `--owner`, `--dns-address`, `--providers` (`auto`), `--replicas` (`3`), `--lease-days` (`30`), `--spa` (`true`), `--listen` (`127.0.0.1:8090`), `--no-open`, `--global-config` | One-command interactive publish wizard: packs the site, auto-discovers and probes mainnet TON Storage providers, starts an ephemeral ADNL/DHT seeder, serves an embedded site preview (`/preview/`), and opens a local browser UI for 1-tap TonConnect Wallet W5 approval (or manual `ton://transfer/...` links) with live provider sync and DNS polling. |
-| `pack` | `--dir`, `--out` (`.ton-pages/bag`), `--chunk-size` (`131072`), `--spa`, `--include-dotfiles`, `--description`, `--verify`, `--json` | Packs files in sorted POSIX order into a standard TON Storage bag (`files/`, `torrent.info.boc`, `torrent.header.tl`, `manifest.json`) with real TON cell Merkle tree and deterministic `BagID`. `--verify` checks every piece against the Merkle root with TON Merkle proofs. |
+| `init` | `[dir]`, `--template` (`minimal\|landing\|spa`), `--force`, `--json` | Scaffolds a zero-dependency Tonnet-ready static site (system fonts, local SVG icon, `_redirects`) that passes `ton-pages audit` and `ton-pages pack --verify` out of the box. |
+| `audit` | `<dir>`, `--strict`, `--json` | Scans HTML/CSS/JS for external network URLs (CDNs, Google Fonts, trackers) that break in `Tonnet-Browser`, broken internal links/assets, missing `index.html`, and accidental dotfiles or source maps. |
+| `publish` | `<dir> <domain.ton>`, `--dir`, `--domain`, `--owner`, `--dns-address`, `--providers` (`auto`), `--registry`, `--replicas` (`3`), `--lease-days` (`30`), `--spa` (`true`), `--listen` (`127.0.0.1:8090`), `--public-ip`, `--state-dir` (`.ton-pages`), `--no-open`, `--no-audit`, `--global-config`, `--timeout` | One-command interactive publish wizard: runs pre-flight `audit`, packs the site, auto-discovers and probes mainnet TON Storage providers, starts an ADNL/DHT seeder, verifies `.ton` DNS NFT ownership, and opens a light/dark local browser UI for 1-tap TonConnect Wallet W5 approval with live sync tracking and release history recording. |
+| `pack` | `--dir`, `--out` (`.ton-pages/bag`), `--chunk-size` (`131072`), `--spa`, `--include-dotfiles`, `--description`, `--verify`, `--json` | Streams files in sorted POSIX order into a standard TON Storage bag (`files/`, `torrent.info.boc`, `torrent.header.tl`, `manifest.json`) with real TON cell Merkle tree and deterministic `BagID`. `--verify` checks every piece against the Merkle root with TON Merkle proofs. |
 | `preview` | `--bag` (`.ton-pages/bag`), `--listen` (`127.0.0.1:8080`) | Serves files directly from a packed bag directory, honoring `routing.redirects` (`301`/`302`/`200` rewrites), `routing.spa` (`index.html` fallback), `manifest.json` MIME types, path traversal rejection, and `X-Ton-Bag-Id` headers. |
-| `seed` | `--bag` (`.ton-pages/bag`), `--listen` (`:0`), `--global-config`, `--duration` (`10m`), `--until-synced`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--state` (`.ton-pages/state.json`), `--min-replicas` (`1`), `--poll-interval` (`5s`), `--timeout` (`10s`), `--json` | Loads a packed bag into `tonutils-storage` and seeds it over ADNL/DHT. With `--until-synced`, polls `--providers` (or auto-discovered providers) until at least `--min-replicas` reach 100% synced, then exits cleanly (exits non-zero on timeout). |
+| `seed` | `--bag` (`.ton-pages/bag`), `--listen` (`:0`), `--public-ip`, `--global-config`, `--duration` (`10m`), `--until-synced`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--state` (`.ton-pages/state.json`), `--min-replicas` (`1`), `--poll-interval` (`5s`), `--timeout` (`10s`), `--json` | Loads a packed bag into `tonutils-storage` and seeds it over ADNL/DHT (publishing inbound DHT address when `--public-ip` or explicit host is set, and proactively dialing storage provider overlays when behind NAT). With `--until-synced`, exits cleanly once `--min-replicas` reach 100%. |
 | `providers` | `--limit` (`10`), `--min-uptime` (`95`), `--min-free-gb` (`0`), `--registry` (`https://mytonprovider.org/api/v1/providers/search`), `--format` (`table\|csv\|json`), `--timeout` (`10s`), `--json` | Queries live mainnet TON Storage providers, filters online nodes (`status == 0`) above `--min-uptime`, and ranks them by rating then uptime. `--format csv` outputs comma-separated `ton://<pubkey>` URIs ready for `--providers`. |
 | `pin` | `--bag`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--owner-address`, `--global-config`, `--replicas` (`3`), `--max-price-nanoton` (`0`), `--lease-days` (`30`), `--domain`, `--state` (`.ton-pages/state.json`), `--timeout` (`10s`), `--dry-run`, `--json` | Probes native TON Storage providers over ADNL/DHT/RLDP2 to generate Storage V1 contract funding payloads, or uploads to HTTP pinning gateways with spillover retries. Saves leases to `state.json`. |
 | `dns-update` | `--domain`, `--bag`, `--site-adnl`, `--dns-address`, `--registry-address`, `--wallet-version` (`v5r1`), `--amount-nanoton` (`50000000`), `--query-id` (`0`), `--global-config`, `--liteserver`, `--timeout` (`15s`), `--tonconnect-link`, `--json` | Builds standard TEP-81 `change_dns_record` (`0x4eb1f0f9`) BoCs using `tonutils-go/tvm/cell` for `sha256("storage")`, `sha256("site")` (storage BagID `0x7473` and optional ADNL `0xad01`), optional `PagesRegistry` BoC, and `ton://transfer/<EQ...>` links. Normalizes raw `0:...` or `UQ...` addresses to friendly bounceable `EQ...` and auto-resolves the `.ton` DNS NFT contract address when `--global-config` or `--liteserver` is set. |
@@ -185,7 +201,7 @@ jobs:
 | `rollback` | `--domain`, `--to`, `--list`, `--state-dir` (`.ton-pages`), `--min-replicas` (`1`), `--site-adnl`, `--dns-address`, `--registry-address`, `--wallet-version`, `--tonconnect-link`, `--global-config`, `--skip-pin-check`, `--timeout`, `--dry-run`, `--json` | Lists prior releases or switches active release back to a previous `release-id` or `bagId`, re-checks live provider pin health, and builds a rollback DNS and `PagesRegistry` payload. |
 | `history` | `--domain`, `--state-dir` (`.ton-pages`), `--limit` (`20`), `--json` | Displays recorded release history (release ID, timestamp, commit SHA, `bagId`, pin count, status). |
 | `verify` | `--domain`, `--expected-bag`, `--expected-adnl`, `--expected-body-sha256`, `--global-config`, `--liteserver`, `--check-adnl`, `--gateway` / `--verify-url`, `--path` (`/`), `--timeout` (`10s`), `--json` | Verifies live `.ton` DNS records on-chain via TON liteserver (plus optional ADNL/RLDP2 DHT probe) and/or fetches over an HTTP gateway with per-stage latency breakdown. |
-| `status` | `--state` (`.ton-pages/state.json`), `--min-replicas` (`2`), `--renew-before` (`72h`), `--global-config`, `--timeout` (`10s`), `--json` | Probes active provider pins (verifying TON Storage Merkle proofs in native mode), flags degraded replication or expiring leases, and exits non-zero when below threshold. |
+| `status` | `[domain.ton]`, `--domain`, `--contract`, `--state` (`.ton-pages/state.json`), `--min-replicas` (`2`), `--renew-before` (`72h`), `--global-config`, `--timeout` (`10s`), `--json` | Inspects live on-chain `.ton` DNS records + Storage Contract V1 (`GetProvidersV1`, `GetStorageInfoV1`, balance, estimated days left) and/or probes active provider pins, flagging degraded replication or expiring leases. |
 
 ## Tolk Contract
 
@@ -220,16 +236,21 @@ npm test
 │   ├── package.json                    # @ton/tolk-js + @ton/sandbox test harness
 │   └── test/pages_registry.test.mjs    # TVM sandbox tests (deploy, 8-slot eviction, rollback, auth)
 ├── internal/
-│   ├── bag/                            # Real TON Storage bags via tonutils-storage, cell Merkle proofs, verify
+│   ├── audit/                          # Pre-publish static audit (external CDNs, broken links, dotfiles)
+│   ├── bag/                            # Streaming TON Storage bags via tonutils-storage, cell Merkle proofs, verify
 │   ├── cli/                            # Subcommands, flags, atomic W5 bundle wiring, pipeline tests
 │   ├── dns/                            # TEP-81 BoCs, atomic W5 TonConnect bundles, liteserver DNS, history
 │   ├── pinner/                         # Native ADNL/RLDP2 storage providers + Storage V1 contracts, HTTP adapter
 │   ├── preview/                        # Local packed-bag HTTP preview server (_redirects, SPA, X-Ton-Bag-Id)
-│   ├── publish/                        # One-command interactive publish wizard (TonConnect, live sync, embedded UI)
+│   ├── publish/                        # One-command interactive publish wizard (TonConnect, live sync, light/dark UI)
+│   ├── scaffold/                       # Zero-dependency Tonnet-ready starter templates (minimal, landing, spa)
 │   ├── seeder/                         # Ephemeral ADNL/DHT bag seeder with --until-synced provider polling
 │   └── verify/                         # Native liteserver DNS + ADNL/RLDP2 DHT prober, HTTP gateway verifier
+├── site/                               # Bundled Mondrian-framed bento landing page for ton-pages
+├── tonconnect-manifest.json            # Public TonConnect v2 manifest for ton-pages publish
 └── .github/workflows/
     ├── ci.yml                          # ubuntu-24.04 CI (Go vet/test -race/build + contracts TVM tests)
     ├── live-smoke.yml                  # Manual/weekly mainnet smoke test (BagID parity + foundation.ton DNS)
-    └── release.yml                     # v* tag release workflow (cross-platform binaries + SHA-256 checksums)
+    ├── release.yml                     # v* tag release workflow (cross-platform binaries + SHA-256 checksums)
+    └── site-pack.yml                   # Deterministic BagID & Merkle verification for site/
 ```

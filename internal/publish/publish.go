@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Aloeidae/ton-pages/internal/audit"
 	"github.com/Aloeidae/ton-pages/internal/bag"
 	"github.com/Aloeidae/ton-pages/internal/dns"
 	"github.com/Aloeidae/ton-pages/internal/pinner"
@@ -35,22 +36,25 @@ const (
 var webFS embed.FS
 
 type Options struct {
-	SourceDir     string
-	Domain        string
-	StateDir      string
-	OwnerAddress  string
-	DNSAddress    string
-	Providers     []string
-	Replicas      int
-	LeaseDays     int
-	SPA           bool
-	GlobalConfig  string
-	RegistryURL   string
-	ListenAddr    string
-	PollInterval  time.Duration
-	Timeout       time.Duration
-	ManifestURL   string
-	DisableSeeder bool
+	SourceDir      string
+	Domain         string
+	StateDir       string
+	OwnerAddress   string
+	DNSAddress     string
+	Providers      []string
+	Replicas       int
+	LeaseDays      int
+	SPA            bool
+	GlobalConfig   string
+	RegistryURL    string
+	ListenAddr     string
+	SeedListenAddr string
+	PublicIP       string
+	PollInterval   time.Duration
+	Timeout        time.Duration
+	ManifestURL    string
+	DisableSeeder  bool
+	NoAudit        bool
 }
 
 type ProviderView struct {
@@ -76,42 +80,60 @@ type ManualLinks struct {
 	StorageDNS      string `json:"storage_dns,omitempty"`
 }
 
+type SeederHandle struct {
+	Stop       func()
+	Mode       string
+	ListenAddr string
+	PublicAddr string
+	ADNLID     string
+}
+
 type StateSnapshot struct {
-	Stage                string          `json:"stage"`
-	Domain               string          `json:"domain"`
-	DNSAddress           string          `json:"dns_address"`
-	OwnerAddress         string          `json:"owner_address,omitempty"`
-	BagID                string          `json:"bag_id"`
-	RootHash             string          `json:"root_hash"`
-	FileCount            int             `json:"file_count"`
-	TotalSize            int64           `json:"total_size"`
-	PieceCount           int64           `json:"piece_count"`
-	SPA                  bool            `json:"spa"`
-	LeaseDays            int             `json:"lease_days"`
-	Replicas             int             `json:"replicas"`
-	ContractAddress      string          `json:"contract_address,omitempty"`
-	StorageCostNanoton   uint64          `json:"storage_cost_nanoton"`
-	DNSCostNanoton       uint64          `json:"dns_cost_nanoton"`
-	TotalCostNanoton     uint64          `json:"total_cost_nanoton"`
-	ManifestURL          string          `json:"manifest_url"`
-	SeederActive         bool            `json:"seeder_active"`
-	SeederError          string          `json:"seeder_error,omitempty"`
-	NeedsWallet          bool            `json:"needs_wallet"`
-	WalletSubmitted      bool            `json:"wallet_submitted"`
-	DNSLive              bool            `json:"dns_live"`
-	CurrentOnChainBag    string          `json:"current_onchain_bag,omitempty"`
-	SyncedReplicas       int             `json:"synced_replicas"`
-	Providers            []ProviderView  `json:"providers"`
-	AtomicTx             *AtomicTxPayload `json:"atomic_tx,omitempty"`
-	ManualLinks          ManualLinks     `json:"manual_links"`
-	LastCheckedAt        int64           `json:"last_checked_at"`
-	Error                string          `json:"error,omitempty"`
+	Stage              string           `json:"stage"`
+	Domain             string           `json:"domain"`
+	DNSAddress         string           `json:"dns_address"`
+	DNSOwnerAddress    string           `json:"dns_owner_address,omitempty"`
+	OwnerAddress       string           `json:"owner_address,omitempty"`
+	OwnerAddressRaw    string           `json:"owner_address_raw,omitempty"`
+	OwnerMatch         *bool            `json:"owner_match,omitempty"`
+	OwnerWarning       string           `json:"owner_warning,omitempty"`
+	BagID              string           `json:"bag_id"`
+	RootHash           string           `json:"root_hash"`
+	ReleaseID          string           `json:"release_id,omitempty"`
+	FileCount          int              `json:"file_count"`
+	TotalSize          int64            `json:"total_size"`
+	PieceCount         int64            `json:"piece_count"`
+	SPA                bool             `json:"spa"`
+	LeaseDays          int              `json:"lease_days"`
+	Replicas           int              `json:"replicas"`
+	ContractAddress    string           `json:"contract_address,omitempty"`
+	StorageCostNanoton uint64           `json:"storage_cost_nanoton"`
+	DNSRecordNanoton   uint64           `json:"dns_record_nanoton"`
+	DNSCostNanoton     uint64           `json:"dns_cost_nanoton"`
+	TotalCostNanoton   uint64           `json:"total_cost_nanoton"`
+	ManifestURL        string           `json:"manifest_url"`
+	SeederActive       bool             `json:"seeder_active"`
+	SeederMode         string           `json:"seeder_mode,omitempty"`
+	SeederAddr         string           `json:"seeder_addr,omitempty"`
+	SeederADNLID       string           `json:"seeder_adnl_id,omitempty"`
+	SeederError        string           `json:"seeder_error,omitempty"`
+	NeedsWallet        bool             `json:"needs_wallet"`
+	WalletSubmitted    bool             `json:"wallet_submitted"`
+	DNSLive            bool             `json:"dns_live"`
+	CurrentOnChainBag  string           `json:"current_onchain_bag,omitempty"`
+	SyncedReplicas     int              `json:"synced_replicas"`
+	Providers          []ProviderView   `json:"providers"`
+	Audit              *audit.Report    `json:"audit,omitempty"`
+	AtomicTx           *AtomicTxPayload `json:"atomic_tx,omitempty"`
+	ManualLinks        ManualLinks      `json:"manual_links"`
+	LastCheckedAt      int64            `json:"last_checked_at"`
+	Error              string           `json:"error,omitempty"`
 }
 
 type DiscoverFunc func(ctx context.Context, opts pinner.DiscoverOptions) ([]pinner.DiscoveredProvider, error)
 type NewPinnerFunc func(timeout time.Duration) *pinner.Client
 type ResolveDNSFunc func(ctx context.Context, rawDomain string, opts dns.ResolveOptions) (*dns.ResolvedDomain, error)
-type StartSeederFunc func(ctx context.Context, bagDir, globalConfig string) (stop func(), err error)
+type StartSeederFunc func(ctx context.Context, opts seeder.SwarmOptions) (*SeederHandle, error)
 
 type Publisher struct {
 	opts Options
@@ -121,22 +143,30 @@ type Publisher struct {
 	ResolveDNSFn  ResolveDNSFunc
 	StartSeederFn StartSeederFunc
 
-	mu             sync.RWMutex
-	bagDir         string
-	statePath      string
-	manifest       *bag.Manifest
-	providerSpecs  []string
-	discoveredMeta map[string]pinner.DiscoveredProvider
-	pinResult      *pinner.PinResult
-	dnsPlan        *dns.UpdatePlan
-	state          StateSnapshot
+	mu              sync.RWMutex
+	bagDir          string
+	statePath       string
+	manifest        *bag.Manifest
+	providerSpecs   []string
+	discoveredMeta  map[string]pinner.DiscoveredProvider
+	cachedEntries   []pinner.StorageContractProviderEntry
+	cachedViews     []ProviderView
+	onChain         *dns.ResolvedDomain
+	dnsPlan         *dns.UpdatePlan
+	state           StateSnapshot
+	releaseRecorded bool
+
+	transportMu     sync.Mutex
+	sharedTransport pinner.TONProviderTransport
 
 	server     *http.Server
 	listener   net.Listener
 	listenURL  string
 	stopSeeder func()
+	pollCtx    context.Context
 	cancelPoll context.CancelFunc
 	pollWG     sync.WaitGroup
+	closed     bool
 	closeOnce  sync.Once
 }
 
@@ -152,6 +182,9 @@ func New(opts Options) *Publisher {
 	}
 	if opts.ListenAddr == "" {
 		opts.ListenAddr = DefaultListenAddr
+	}
+	if opts.SeedListenAddr == "" {
+		opts.SeedListenAddr = seeder.DefaultListenAddr
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = DefaultPollInterval
@@ -172,36 +205,58 @@ func New(opts Options) *Publisher {
 	}
 }
 
-func defaultStartSeeder(ctx context.Context, bagDir, globalConfig string) (func(), error) {
-	seedCtx, cancel := context.WithCancel(ctx)
-	runner := seeder.NewRunner()
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := runner.Run(seedCtx, seeder.Options{
-			BagDir:       bagDir,
-			ListenAddr:   ":0",
-			GlobalConfig: globalConfig,
-			Duration:     2 * time.Hour,
-			UntilSynced:  false,
-			Timeout:      15 * time.Second,
-		})
-		if err != nil && !errors.Is(err, context.Canceled) {
-			errCh <- err
-		}
-	}()
-	select {
-	case err := <-errCh:
-		cancel()
+func defaultStartSeeder(ctx context.Context, opts seeder.SwarmOptions) (*SeederHandle, error) {
+	handle, _, err := seeder.StartADNLSwarmWithOptions(ctx, opts)
+	if err != nil {
 		return nil, err
-	case <-time.After(150 * time.Millisecond):
-		return cancel, nil
 	}
+	out := &SeederHandle{
+		Stop:       handle.Close,
+		ListenAddr: handle.ListenAddr(),
+		ADNLID:     handle.ADNLID(),
+		Mode:       seeder.ModeNATOutbound,
+	}
+	if reach, ok := handle.(seeder.SwarmReachability); ok {
+		if m := reach.ReachabilityMode(); m != "" {
+			out.Mode = m
+		}
+		out.PublicAddr = reach.PublicAddr()
+	}
+	return out, nil
+}
+
+func (p *Publisher) getPinnerClient(ctx context.Context) (*pinner.Client, error) {
+	client := p.NewPinnerFn(p.opts.Timeout)
+	if client.TONTransport != nil {
+		return client, nil
+	}
+
+	p.transportMu.Lock()
+	defer p.transportMu.Unlock()
+	if p.sharedTransport == nil {
+		trCtx, cancel := context.WithTimeout(ctx, maxDuration(p.opts.Timeout, 15*time.Second))
+		tr, err := pinner.NewADNLProviderTransport(trCtx, p.opts.GlobalConfig)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("initialize shared ADNL transport: %w", err)
+		}
+		p.sharedTransport = tr
+	}
+	client.TONTransport = p.sharedTransport
+	return client, nil
 }
 
 func (p *Publisher) Prepare(ctx context.Context) error {
 	domain, err := dns.NormalizeDomain(p.opts.Domain)
 	if err != nil {
 		return err
+	}
+
+	var auditReport *audit.Report
+	if !p.opts.NoAudit {
+		if rep, audErr := audit.Run(p.opts.SourceDir); audErr == nil {
+			auditReport = rep
+		}
 	}
 
 	bagDir := filepath.Join(p.opts.StateDir, "bag")
@@ -253,77 +308,24 @@ func (p *Publisher) Prepare(ctx context.Context) error {
 			dnsTarget = resolved.NFTAddress
 		}
 	}
-
-	p.mu.Lock()
-	p.bagDir = bagDir
-	p.statePath = statePath
-	p.manifest = manifest
-	p.providerSpecs = specs
-	p.state = StateSnapshot{
-		Stage:          "connect_wallet",
-		Domain:         domain,
-		DNSAddress:     dnsTarget,
-		OwnerAddress:   strings.TrimSpace(p.opts.OwnerAddress),
-		BagID:          manifest.BagID,
-		RootHash:       manifest.RootHash,
-		FileCount:      len(manifest.Files),
-		TotalSize:      manifest.TotalSize,
-		PieceCount:     manifest.ChunkCount,
-		SPA:            manifest.Routing.SPA,
-		LeaseDays:      p.opts.LeaseDays,
-		Replicas:       p.opts.Replicas,
-		ManifestURL:    p.opts.ManifestURL,
-		NeedsWallet:    strings.TrimSpace(p.opts.OwnerAddress) == "",
-		DNSCostNanoton: dns.DefaultDNSAmountNanoton * 2,
-		LastCheckedAt:  time.Now().UTC().Unix(),
-	}
-	if onChain != nil {
-		if onChain.SiteBagID != "" {
-			p.state.CurrentOnChainBag = onChain.SiteBagID
-		} else if onChain.StorageBagID != "" {
-			p.state.CurrentOnChainBag = onChain.StorageBagID
+	if dnsTarget == "" {
+		if resErr != nil {
+			return fmt.Errorf("resolve DNS NFT address for %s failed (%w): pass --dns-address <EQ...> or check network access", domain, resErr)
 		}
-		p.state.DNSLive = strings.EqualFold(onChain.SiteBagID, manifest.BagID) ||
-			strings.EqualFold(onChain.StorageBagID, manifest.BagID)
+		return fmt.Errorf("DNS NFT contract address for %s is unresolved: pass --dns-address <EQ...> or verify the domain exists on-chain", domain)
 	}
-	p.mu.Unlock()
+	dnsTarget, err = dns.FormatBounceableAddress(dnsTarget)
+	if err != nil {
+		return fmt.Errorf("invalid DNS NFT address %q: %w", dnsTarget, err)
+	}
 
-	if err := p.buildPayloadsForOwner(ctx, strings.TrimSpace(p.opts.OwnerAddress), onChain); err != nil {
+	// Probe storage providers once during Prepare and cache their offers.
+	client, err := p.getPinnerClient(ctx)
+	if err != nil {
 		return err
 	}
-
-	if !p.opts.DisableSeeder && p.StartSeederFn != nil {
-		stopFn, seedErr := p.StartSeederFn(ctx, bagDir, p.opts.GlobalConfig)
-		p.mu.Lock()
-		if seedErr != nil {
-			p.state.SeederActive = false
-			p.state.SeederError = seedErr.Error()
-		} else {
-			p.stopSeeder = stopFn
-			p.state.SeederActive = true
-		}
-		p.mu.Unlock()
-	}
-
-	return nil
-}
-
-func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string, onChain *dns.ResolvedDomain) error {
-	p.mu.RLock()
-	manifest := p.manifest
-	bagDir := p.bagDir
-	statePath := p.statePath
-	specs := append([]string(nil), p.providerSpecs...)
-	domain := p.state.Domain
-	dnsAddr := p.state.DNSAddress
-	p.mu.RUnlock()
-
-	dryRun := strings.TrimSpace(ownerAddr) == ""
-	client := p.NewPinnerFn(p.opts.Timeout)
-	pinCtx, cancel := context.WithTimeout(ctx, maxDuration(p.opts.Timeout*2, 25*time.Second))
-	defer cancel()
-
-	pinRes, err := client.Pin(pinCtx, pinner.PinOptions{
+	pinCtx, pinCancel := context.WithTimeout(ctx, maxDuration(p.opts.Timeout*2, 25*time.Second))
+	probeRes, err := client.Pin(pinCtx, pinner.PinOptions{
 		BagID:        manifest.BagID,
 		BagDir:       bagDir,
 		TotalSize:    manifest.TotalSize,
@@ -334,13 +336,107 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 		Providers:    specs,
 		Replicas:     p.opts.Replicas,
 		LeaseDays:    p.opts.LeaseDays,
-		OwnerAddress: ownerAddr,
 		GlobalConfig: p.opts.GlobalConfig,
-		DryRun:       dryRun,
+		DryRun:       true,
 	})
+	pinCancel()
 	if err != nil {
 		return fmt.Errorf("probe storage providers: %w", err)
 	}
+
+	views, cachedEntries := p.extractProbedOffers(probeRes)
+
+	var dnsOwner string
+	var currentBag string
+	var dnsLive bool
+	if onChain != nil {
+		dnsOwner = strings.TrimSpace(onChain.OwnerAddress)
+		currentBag = onChain.EffectiveBagID()
+		dnsLive = strings.EqualFold(onChain.SiteBagID, manifest.BagID) ||
+			strings.EqualFold(onChain.StorageBagID, manifest.BagID)
+	}
+
+	p.mu.Lock()
+	p.bagDir = bagDir
+	p.statePath = statePath
+	p.manifest = manifest
+	p.providerSpecs = specs
+	p.cachedEntries = cachedEntries
+	p.cachedViews = views
+	p.onChain = onChain
+	p.state = StateSnapshot{
+		Stage:             "connect_wallet",
+		Domain:            domain,
+		DNSAddress:        dnsTarget,
+		DNSOwnerAddress:   dnsOwner,
+		OwnerAddress:      strings.TrimSpace(p.opts.OwnerAddress),
+		BagID:             manifest.BagID,
+		RootHash:          manifest.RootHash,
+		FileCount:         len(manifest.Files),
+		TotalSize:         manifest.TotalSize,
+		PieceCount:        manifest.ChunkCount,
+		SPA:               manifest.Routing.SPA,
+		LeaseDays:         p.opts.LeaseDays,
+		Replicas:          p.opts.Replicas,
+		ManifestURL:       p.opts.ManifestURL,
+		NeedsWallet:       strings.TrimSpace(p.opts.OwnerAddress) == "",
+		DNSRecordNanoton:  dns.DefaultDNSAmountNanoton,
+		DNSCostNanoton:    dns.DefaultDNSAmountNanoton * 2,
+		DNSLive:           dnsLive,
+		CurrentOnChainBag: currentBag,
+		Providers:         cloneProviderViews(views),
+		Audit:             auditReport,
+		LastCheckedAt:     time.Now().UTC().Unix(),
+	}
+	p.mu.Unlock()
+
+	if err := p.buildPayloadsForOwner(ctx, strings.TrimSpace(p.opts.OwnerAddress)); err != nil {
+		return err
+	}
+
+	if !p.opts.DisableSeeder && p.StartSeederFn != nil {
+		seedCtx, seedCancel := context.WithTimeout(ctx, maxDuration(p.opts.Timeout, 20*time.Second))
+		seedHandle, seedErr := p.StartSeederFn(seedCtx, seeder.SwarmOptions{
+			BagDir:       bagDir,
+			ListenAddr:   p.opts.SeedListenAddr,
+			PublicIP:     p.opts.PublicIP,
+			GlobalConfig: p.opts.GlobalConfig,
+			Providers:    probeRes.Selected,
+		})
+		seedCancel()
+		p.mu.Lock()
+		if seedErr != nil {
+			p.state.SeederActive = false
+			p.state.SeederError = seedErr.Error()
+		} else if seedHandle != nil {
+			p.stopSeeder = seedHandle.Stop
+			p.state.SeederActive = true
+			p.state.SeederMode = seedHandle.Mode
+			p.state.SeederADNLID = seedHandle.ADNLID
+			if seedHandle.PublicAddr != "" {
+				p.state.SeederAddr = seedHandle.PublicAddr
+			} else {
+				p.state.SeederAddr = seedHandle.ListenAddr
+			}
+		}
+		p.mu.Unlock()
+	}
+
+	return nil
+}
+
+func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string) error {
+	p.mu.RLock()
+	manifest := p.manifest
+	bagDir := p.bagDir
+	statePath := p.statePath
+	domain := p.state.Domain
+	dnsAddr := p.state.DNSAddress
+	dnsOwner := p.state.DNSOwnerAddress
+	onChain := p.onChain
+	cachedEntries := append([]pinner.StorageContractProviderEntry(nil), p.cachedEntries...)
+	baseViews := cloneProviderViews(p.cachedViews)
+	p.mu.RUnlock()
 
 	dnsPlan, err := dns.BuildUpdatePlan(dns.UpdateOptions{
 		Domain:            domain,
@@ -354,10 +450,15 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 		return fmt.Errorf("build dns update plan: %w", err)
 	}
 
-	views := p.buildProviderViews(pinRes)
-	var contractAddr string
-	var storageCost uint64
-	var atomicTx *AtomicTxPayload
+	var (
+		contractAddr string
+		storageCost  uint64
+		atomicTx     *AtomicTxPayload
+		ownerNorm    string
+		ownerRaw     string
+		ownerMatch   *bool
+		ownerWarn    string
+	)
 	manual := ManualLinks{
 		StorageDNS: dnsPlan.StorageRecord.TonTransferLink,
 	}
@@ -365,8 +466,44 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 		manual.SiteDNS = dnsPlan.SiteStorageRecord.TonTransferLink
 	}
 
-	if pinRes.StorageContract != nil {
-		sc := pinRes.StorageContract
+	views := baseViews
+	if strings.TrimSpace(ownerAddr) != "" {
+		addrObj, addrErr := dns.ValidateTONAddress(ownerAddr)
+		if addrErr != nil {
+			return fmt.Errorf("invalid owner address: %w", addrErr)
+		}
+		ownerNorm = addrObj.String()
+		ownerRaw, _ = dns.FormatRawAddress(ownerAddr)
+
+		if dnsOwner != "" {
+			matched := dns.AddressesEqual(ownerNorm, dnsOwner)
+			ownerMatch = &matched
+			if !matched {
+				ownerWarn = fmt.Sprintf("Connected wallet does not match the on-chain owner of %s (%s). Switch wallets before approving or the DNS update will bounce.", domain, dnsOwner)
+			}
+		}
+
+		client, cErr := p.getPinnerClient(ctx)
+		if cErr != nil {
+			return cErr
+		}
+		buildCtx, cancel := context.WithTimeout(ctx, maxDuration(p.opts.Timeout, 15*time.Second))
+		sc, leases, scErr := client.BuildTONStorageContract(buildCtx, pinner.PinOptions{
+			BagID:        manifest.BagID,
+			BagDir:       bagDir,
+			RootHash:     manifest.RootHash,
+			PieceSize:    manifest.ChunkSize,
+			TotalSize:    manifest.TotalSize,
+			ChunkCount:   manifest.ChunkCount,
+			LeaseDays:    p.opts.LeaseDays,
+			OwnerAddress: ownerNorm,
+			GlobalConfig: p.opts.GlobalConfig,
+		}, cachedEntries)
+		cancel()
+		if scErr != nil {
+			return fmt.Errorf("build storage contract: %w", scErr)
+		}
+
 		contractAddr = sc.ContractAddress
 		storageCost = sc.FundingAmountNanoton
 		manual.StorageContract = sc.TonTransferLink
@@ -389,9 +526,11 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 			Messages:   msgs,
 		}
 
-		if len(pinRes.Leases) > 0 {
-			st, stErr := pinner.LoadState(statePath)
-			if stErr == nil {
+		// Sync views if on-chain merge preserved additional existing providers.
+		views = p.mergeProviderViews(baseViews, sc.Providers)
+
+		if len(leases) > 0 {
+			if st, stErr := pinner.LoadState(statePath); stErr == nil {
 				st.UpsertBagMeta(
 					manifest.BagID,
 					domain,
@@ -399,7 +538,7 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 					manifest.ChunkSize,
 					manifest.TotalSize,
 					manifest.ChunkCount,
-					pinRes.Leases,
+					leases,
 					time.Now().UTC().Unix(),
 				)
 				_ = pinner.SaveState(statePath, st)
@@ -419,19 +558,22 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 	}
 
 	p.mu.Lock()
-	p.pinResult = pinRes
 	p.dnsPlan = dnsPlan
-	p.state.OwnerAddress = ownerAddr
+	p.state.OwnerAddress = ownerNorm
+	p.state.OwnerAddressRaw = ownerRaw
+	p.state.OwnerMatch = ownerMatch
+	p.state.OwnerWarning = ownerWarn
 	p.state.DNSAddress = dnsPlan.DNSAddress
 	p.state.ContractAddress = contractAddr
 	p.state.StorageCostNanoton = storageCost
+	p.state.DNSRecordNanoton = dnsPlan.AmountNanoton
 	p.state.DNSCostNanoton = dnsCost
 	p.state.TotalCostNanoton = storageCost + dnsCost
 	p.state.Providers = views
 	p.state.AtomicTx = atomicTx
 	p.state.ManualLinks = manual
-	p.state.NeedsWallet = ownerAddr == ""
-	if ownerAddr != "" && p.state.Stage == "connect_wallet" {
+	p.state.NeedsWallet = ownerNorm == ""
+	if ownerNorm != "" && p.state.Stage == "connect_wallet" {
 		p.state.Stage = "ready_to_approve"
 	}
 	p.state.LastCheckedAt = time.Now().UTC().Unix()
@@ -440,13 +582,14 @@ func (p *Publisher) buildPayloadsForOwner(ctx context.Context, ownerAddr string,
 	return nil
 }
 
-func (p *Publisher) buildProviderViews(pinRes *pinner.PinResult) []ProviderView {
+func (p *Publisher) extractProbedOffers(pinRes *pinner.PinResult) ([]ProviderView, []pinner.StorageContractProviderEntry) {
 	probedByURL := make(map[string]pinner.ProbedProvider, len(pinRes.Probed))
 	for _, pr := range pinRes.Probed {
 		probedByURL[pr.URL] = pr
 	}
 
 	views := make([]ProviderView, 0, len(pinRes.Selected))
+	entries := make([]pinner.StorageContractProviderEntry, 0, len(pinRes.Selected))
 	for _, sel := range pinRes.Selected {
 		pr := probedByURL[sel]
 		pubKey := pr.Info.ProviderID
@@ -471,8 +614,48 @@ func (p *Publisher) buildProviderViews(pinRes *pinner.PinResult) []ProviderView 
 			Synced:              false,
 			ProgressPercent:     0,
 		})
+		if _, normKey, ok := pinner.ParseTONProviderKey(pubKey); ok {
+			maxSpan := uint32(pr.Info.MaxSpanSec)
+			if maxSpan == 0 {
+				maxSpan = 86400
+			}
+			entries = append(entries, pinner.StorageContractProviderEntry{
+				ProviderKeyHex:       normKey,
+				MaxSpan:              maxSpan,
+				RatePerMBDayNanoton:  pr.Info.PricePerMBDayNanoton,
+				EstimatedCostNanoton: pr.EstimatedPriceNanoton,
+			})
+		}
 	}
-	return views
+	return views, entries
+}
+
+func (p *Publisher) mergeProviderViews(base []ProviderView, entries []pinner.StorageContractProviderEntry) []ProviderView {
+	byKey := make(map[string]ProviderView, len(base))
+	for _, v := range base {
+		byKey[strings.ToLower(v.PubKey)] = v
+	}
+	out := make([]ProviderView, 0, len(entries))
+	for _, e := range entries {
+		k := strings.ToLower(e.ProviderKeyHex)
+		if existing, ok := byKey[k]; ok {
+			out = append(out, existing)
+			continue
+		}
+		loc := ""
+		if d, ok := p.discoveredMeta[k]; ok && d.Location != nil {
+			loc = strings.Trim(strings.Join([]string{d.Location.CountryISO, d.Location.City}, " / "), " /")
+		}
+		out = append(out, ProviderView{
+			PubKey:              k,
+			URI:                 "provider:" + k,
+			Location:            loc,
+			RatePerMBDayNanoton: e.RatePerMBDayNanoton,
+			EstimatedNanoton:    e.EstimatedCostNanoton,
+			Status:              "waiting",
+		})
+	}
+	return out
 }
 
 func (p *Publisher) Start(ctx context.Context) (string, error) {
@@ -525,20 +708,19 @@ func (p *Publisher) Start(ctx context.Context) (string, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	pollCtx, cancel := context.WithCancel(ctx)
+
 	p.mu.Lock()
 	p.listener = ln
 	p.server = srv
 	p.listenURL = "http://" + ln.Addr().String()
+	p.pollCtx = pollCtx
+	p.cancelPoll = cancel
 	p.mu.Unlock()
 
 	go func() {
 		_ = srv.Serve(ln)
 	}()
-
-	pollCtx, cancel := context.WithCancel(ctx)
-	p.mu.Lock()
-	p.cancelPoll = cancel
-	p.mu.Unlock()
 
 	p.pollWG.Add(1)
 	go func() {
@@ -559,7 +741,11 @@ func (p *Publisher) Snapshot() StateSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	cp := p.state
-	cp.Providers = append([]ProviderView(nil), p.state.Providers...)
+	cp.Providers = cloneProviderViews(p.state.Providers)
+	if p.state.OwnerMatch != nil {
+		v := *p.state.OwnerMatch
+		cp.OwnerMatch = &v
+	}
 	return cp
 }
 
@@ -567,6 +753,7 @@ func (p *Publisher) Close(ctx context.Context) error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
+		p.closed = true
 		cancelPoll := p.cancelPoll
 		stopSeeder := p.stopSeeder
 		srv := p.server
@@ -579,6 +766,14 @@ func (p *Publisher) Close(ctx context.Context) error {
 		if stopSeeder != nil {
 			stopSeeder()
 		}
+
+		p.transportMu.Lock()
+		if p.sharedTransport != nil {
+			p.sharedTransport.Close()
+			p.sharedTransport = nil
+		}
+		p.transportMu.Unlock()
+
 		if srv != nil {
 			closeErr = srv.Shutdown(ctx)
 		}
@@ -611,7 +806,7 @@ func (p *Publisher) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid TON wallet address"})
 		return
 	}
-	if err := p.buildPayloadsForOwner(r.Context(), owner, nil); err != nil {
+	if err := p.buildPayloadsForOwner(r.Context(), owner); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -628,8 +823,19 @@ func (p *Publisher) handleSubmitted(w http.ResponseWriter, r *http.Request) {
 	if p.state.Stage == "ready_to_approve" || p.state.Stage == "connect_wallet" {
 		p.state.Stage = "seeding"
 	}
+	canPoll := !p.closed && p.pollCtx != nil
+	pollCtx := p.pollCtx
+	if canPoll {
+		p.pollWG.Add(1)
+	}
 	p.mu.Unlock()
-	go p.pollOnce(context.Background())
+
+	if canPoll {
+		go func() {
+			defer p.pollWG.Done()
+			p.pollOnce(pollCtx)
+		}()
+	}
 	writeJSON(w, http.StatusOK, p.Snapshot())
 }
 
@@ -651,7 +857,7 @@ func (p *Publisher) pollOnce(ctx context.Context) {
 	domain := p.state.Domain
 	bagID := p.state.BagID
 	contractAddr := p.state.ContractAddress
-	providers := append([]ProviderView(nil), p.state.Providers...)
+	providers := cloneProviderViews(p.state.Providers)
 	statePath := p.statePath
 	replicas := p.state.Replicas
 	p.mu.RUnlock()
@@ -662,15 +868,13 @@ func (p *Publisher) pollOnce(ctx context.Context) {
 	// Check live on-chain DNS update.
 	dnsLive := false
 	currentBag := ""
+	dnsOwner := ""
 	if rec, err := p.ResolveDNSFn(pollCtx, domain, dns.ResolveOptions{
 		GlobalConfig: p.opts.GlobalConfig,
 		Timeout:      p.opts.Timeout,
 	}); err == nil && rec != nil {
-		if rec.SiteBagID != "" {
-			currentBag = rec.SiteBagID
-		} else if rec.StorageBagID != "" {
-			currentBag = rec.StorageBagID
-		}
+		currentBag = rec.EffectiveBagID()
+		dnsOwner = strings.TrimSpace(rec.OwnerAddress)
 		if strings.EqualFold(rec.SiteBagID, bagID) || strings.EqualFold(rec.StorageBagID, bagID) {
 			dnsLive = true
 		}
@@ -681,42 +885,48 @@ func (p *Publisher) pollOnce(ctx context.Context) {
 	if contractAddr != "" && len(providers) > 0 {
 		st, err := pinner.LoadState(statePath)
 		if err == nil && len(st.Bags) > 0 {
-			client := p.NewPinnerFn(p.opts.Timeout)
-			report := client.CheckStatus(pollCtx, st, pinner.StatusOptions{
-				MinReplicas:  replicas,
-				GlobalConfig: p.opts.GlobalConfig,
-			})
-			byURL := make(map[string]pinner.LeaseHealth)
-			for _, b := range report.Bags {
-				if strings.EqualFold(b.BagID, bagID) {
-					for _, lh := range b.Leases {
-						byURL[lh.ProviderURL] = lh
+			if client, cErr := p.getPinnerClient(pollCtx); cErr == nil {
+				report := client.CheckStatus(pollCtx, st, pinner.StatusOptions{
+					MinReplicas:  replicas,
+					GlobalConfig: p.opts.GlobalConfig,
+				})
+				byURL := make(map[string]pinner.LeaseHealth)
+				for _, b := range report.Bags {
+					if strings.EqualFold(b.BagID, bagID) {
+						for _, lh := range b.Leases {
+							byURL[lh.ProviderURL] = lh
+						}
 					}
 				}
-			}
-			for i := range providers {
-				if lh, ok := byURL[providers[i].URI]; ok {
-					if lh.Active {
-						providers[i].Status = "synced"
-						providers[i].Synced = true
-						providers[i].ProgressPercent = 100
-						providers[i].Error = ""
-						syncedCount++
-					} else if lh.Reachable {
-						providers[i].Status = lh.Status
-						if providers[i].Status == "" || strings.EqualFold(providers[i].Status, "error") {
+				for i := range providers {
+					if lh, ok := byURL[providers[i].URI]; ok {
+						if lh.Active {
+							providers[i].Status = "synced"
+							providers[i].Synced = true
+							providers[i].ProgressPercent = 100
+							providers[i].Error = ""
+							syncedCount++
+						} else if lh.Reachable {
+							providers[i].Status = lh.Status
+							if providers[i].Status == "" || strings.EqualFold(providers[i].Status, "error") {
+								providers[i].Status = "waiting"
+							}
+							providers[i].Synced = false
+							providers[i].Error = lh.Error
+						} else {
 							providers[i].Status = "waiting"
+							providers[i].Error = ""
 						}
-						providers[i].Synced = false
-						providers[i].Error = lh.Error
-					} else {
-						providers[i].Status = "waiting"
-						providers[i].Error = ""
 					}
 				}
 			}
 		}
 	}
+
+	var shouldRecord bool
+	var recManifest *bag.Manifest
+	var recPrimaryLink string
+	var recProviders []string
 
 	p.mu.Lock()
 	p.state.Providers = providers
@@ -725,13 +935,48 @@ func (p *Publisher) pollOnce(ctx context.Context) {
 	if currentBag != "" {
 		p.state.CurrentOnChainBag = currentBag
 	}
+	if dnsOwner != "" && p.state.DNSOwnerAddress == "" {
+		p.state.DNSOwnerAddress = dnsOwner
+	}
 	if dnsLive && syncedCount >= p.state.Replicas && p.state.Replicas > 0 {
 		p.state.Stage = "live"
 	} else if (syncedCount > 0 || p.state.WalletSubmitted) && p.state.Stage != "live" {
 		p.state.Stage = "seeding"
 	}
+	if !p.releaseRecorded && (p.state.Stage == "live" || (p.state.WalletSubmitted && dnsLive)) {
+		p.releaseRecorded = true
+		shouldRecord = true
+		recManifest = p.manifest
+		if p.dnsPlan != nil {
+			recPrimaryLink = p.dnsPlan.PrimaryLink
+		}
+		for _, pr := range providers {
+			recProviders = append(recProviders, pr.URI)
+		}
+	}
 	p.state.LastCheckedAt = time.Now().UTC().Unix()
 	p.mu.Unlock()
+
+	if shouldRecord && recManifest != nil {
+		histPath := filepath.Join(p.opts.StateDir, dns.HistoryFileName)
+		if hist, hErr := dns.LoadHistory(histPath); hErr == nil {
+			rel := hist.RecordDeploy(dns.Release{
+				Domain:     domain,
+				BagID:      recManifest.BagID,
+				CreatedAt:  time.Now().UTC().Unix(),
+				Providers:  recProviders,
+				PinCount:   len(recProviders),
+				TotalSize:  recManifest.TotalSize,
+				ChunkCount: recManifest.ChunkCount,
+				DNSLink:    recPrimaryLink,
+			})
+			if dns.SaveHistory(histPath, hist) == nil {
+				p.mu.Lock()
+				p.state.ReleaseID = rel.ID
+				p.mu.Unlock()
+			}
+		}
+	}
 }
 
 func OpenBrowser(targetURL string) error {
@@ -743,6 +988,15 @@ func OpenBrowser(targetURL string) error {
 	default:
 		return exec.Command("xdg-open", targetURL).Start()
 	}
+}
+
+func cloneProviderViews(in []ProviderView) []ProviderView {
+	if len(in) == 0 {
+		return []ProviderView{}
+	}
+	out := make([]ProviderView, len(in))
+	copy(out, in)
+	return out
 }
 
 func cleanSpecs(in []string) []string {

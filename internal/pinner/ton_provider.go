@@ -42,7 +42,33 @@ type TONProviderTransport interface {
 	Close()
 }
 
+type ContractProvidersFetcher func(ctx context.Context, contractAddr *tonaddress.Address, globalConfig string) ([]contract.ProviderDataV1, error)
+
+type OnChainProviderStatus struct {
+	ProviderKeyHex   string `json:"provider_key_hex"`
+	RatePerMBNanoton uint64 `json:"rate_per_mb_nanoton"`
+	MaxSpanSec       uint32 `json:"max_span_sec"`
+	LastProofAt      int64  `json:"last_proof_at"`
+	ByteToProof      uint64 `json:"byte_to_proof"`
+	Nonce            uint64 `json:"nonce"`
+}
+
+type OnChainContractStatus struct {
+	ContractAddress       string                  `json:"contract_address"`
+	Deployed              bool                    `json:"deployed"`
+	BagID                 string                  `json:"bag_id,omitempty"`
+	RootHash              string                  `json:"root_hash,omitempty"`
+	OwnerAddress          string                  `json:"owner_address,omitempty"`
+	TotalSize             uint64                  `json:"total_size,omitempty"`
+	PieceSize             uint64                  `json:"piece_size,omitempty"`
+	BalanceNanoton        uint64                  `json:"balance_nanoton"`
+	DailyBurnNanoton      uint64                  `json:"daily_burn_nanoton"`
+	EstimatedDaysLeft     float64                 `json:"estimated_days_left"`
+	Providers             []OnChainProviderStatus `json:"providers,omitempty"`
+}
+
 type ADNLProviderTransport struct {
+	priv   ed25519.PrivateKey
 	gate   *adnl.Gateway
 	dht    *dht.Client
 	client *transport.Client
@@ -59,14 +85,21 @@ func NewADNLProviderTransport(ctx context.Context, globalConfig string) (*ADNLPr
 	}
 	gate := adnl.NewGateway(priv)
 	if err := gate.StartClient(); err != nil {
+		for i := range priv {
+			priv[i] = 0
+		}
 		return nil, fmt.Errorf("start adnl gateway client: %w", err)
 	}
 	dhtClient, err := dht.NewClientFromConfig(gate, cfg)
 	if err != nil {
 		_ = gate.Close()
+		for i := range priv {
+			priv[i] = 0
+		}
 		return nil, fmt.Errorf("create dht client: %w", err)
 	}
 	return &ADNLProviderTransport{
+		priv:   priv,
 		gate:   gate,
 		dht:    dhtClient,
 		client: transport.NewClient(gate, dhtClient),
@@ -87,6 +120,9 @@ func (a *ADNLProviderTransport) Close() {
 	}
 	if a.gate != nil {
 		_ = a.gate.Close()
+	}
+	for i := range a.priv {
+		a.priv[i] = 0
 	}
 }
 
@@ -347,6 +383,18 @@ func (c *Client) pinTONProviders(ctx context.Context, opts PinOptions, bagID str
 		})
 	}
 
+	entries = c.mergeOnChainContractProviders(
+		ctx,
+		bagID,
+		rootHashHex,
+		uint64(totalSize),
+		uint32(pieceSize),
+		ownerAddr,
+		entries,
+		leaseDays,
+		opts.GlobalConfig,
+	)
+
 	contractPayload, err := BuildStorageContractPayload(
 		bagID,
 		rootHashHex,
@@ -363,23 +411,307 @@ func (c *Client) pinTONProviders(ctx context.Context, opts PinOptions, bagID str
 
 	nowTs := c.now().Unix()
 	expiresAt := nowTs + int64(leaseDays)*86400
-	for _, ch := range chosen {
+	for _, e := range entries {
 		result.Leases = append(result.Leases, ProviderLease{
 			Mode:                ModeTONProvider,
-			ProviderURL:         ch.probed.URL,
-			ProviderID:          ch.keyHex,
+			ProviderURL:         "provider:" + e.ProviderKeyHex,
+			ProviderID:          e.ProviderKeyHex,
 			ContractAddress:     contractPayload.ContractAddress,
 			OwnerAddress:        ownerAddr.String(),
 			Status:              "pending_funding",
-			PriceNanoton:        ch.probed.EstimatedPriceNanoton,
-			RatePerMBDayNanoton: bigIntToUint64(ch.offer.RatePerMBNano),
-			MaxSpan:             ch.offer.Span,
+			PriceNanoton:        e.EstimatedCostNanoton,
+			RatePerMBDayNanoton: e.RatePerMBDayNanoton,
+			MaxSpan:             e.MaxSpan,
 			PinnedAt:            nowTs,
 			ExpiresAt:           expiresAt,
 		})
 	}
 
 	return result, nil
+}
+
+// BuildTONStorageContract builds a Storage Contract V1 payload and lease records from
+// already-probed provider entries without re-probing ADNL/DHT.
+func (c *Client) BuildTONStorageContract(
+	ctx context.Context,
+	opts PinOptions,
+	entries []StorageContractProviderEntry,
+) (*StorageContractPayload, []ProviderLease, error) {
+	bagID := strings.ToLower(strings.TrimSpace(opts.BagID))
+	if !bag.IsValidBagID(bagID) {
+		return nil, nil, fmt.Errorf("invalid bag id %q", opts.BagID)
+	}
+	leaseDays := opts.LeaseDays
+	if leaseDays <= 0 {
+		leaseDays = DefaultLeaseDays
+	}
+	totalSize := opts.TotalSize
+	pieceSize := opts.PieceSize
+	rootHashHex := strings.ToLower(strings.TrimSpace(opts.RootHash))
+	if opts.BagDir != "" && (totalSize <= 0 || pieceSize <= 0 || rootHashHex == "") {
+		ti, _, err := bag.LoadTorrentInfo(opts.BagDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load torrent info for storage contract: %w", err)
+		}
+		if totalSize <= 0 {
+			totalSize = int64(ti.FileSize)
+		}
+		if pieceSize <= 0 {
+			pieceSize = int64(ti.PieceSize)
+		}
+		if rootHashHex == "" {
+			rootHashHex = hex.EncodeToString(ti.RootHash)
+		}
+	}
+	if totalSize <= 0 {
+		return nil, nil, errors.New("total_size is required for TON Storage contract payload")
+	}
+	if pieceSize <= 0 {
+		pieceSize = bag.DefaultChunkSize
+	}
+	if rootHashHex == "" {
+		return nil, nil, errors.New("root_hash is required to build TON Storage V1 contract payload")
+	}
+	ownerAddr, err := dns.ValidateTONAddress(opts.OwnerAddress)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid owner address: %w", err)
+	}
+	if len(entries) == 0 {
+		return nil, nil, errors.New("at least one storage provider entry is required")
+	}
+
+	merged := c.mergeOnChainContractProviders(
+		ctx,
+		bagID,
+		rootHashHex,
+		uint64(totalSize),
+		uint32(pieceSize),
+		ownerAddr,
+		entries,
+		leaseDays,
+		opts.GlobalConfig,
+	)
+
+	payload, err := BuildStorageContractPayload(
+		bagID,
+		rootHashHex,
+		uint64(totalSize),
+		uint32(pieceSize),
+		ownerAddr,
+		merged,
+		leaseDays,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	nowTs := c.now().Unix()
+	expiresAt := nowTs + int64(leaseDays)*86400
+	leases := make([]ProviderLease, 0, len(merged))
+	for _, e := range merged {
+		leases = append(leases, ProviderLease{
+			Mode:                ModeTONProvider,
+			ProviderURL:         "provider:" + e.ProviderKeyHex,
+			ProviderID:          e.ProviderKeyHex,
+			ContractAddress:     payload.ContractAddress,
+			OwnerAddress:        ownerAddr.String(),
+			Status:              "pending_funding",
+			PriceNanoton:        e.EstimatedCostNanoton,
+			RatePerMBDayNanoton: e.RatePerMBDayNanoton,
+			MaxSpan:             e.MaxSpan,
+			PinnedAt:            nowTs,
+			ExpiresAt:           expiresAt,
+		})
+	}
+	return payload, leases, nil
+}
+
+// MergeStorageContractProviders preserves existing on-chain V1 providers when updating
+// an already-deployed Storage Contract V1 (whose 0x3dc680ae op replaces the full provider dict).
+func MergeStorageContractProviders(
+	existing []contract.ProviderDataV1,
+	desired []StorageContractProviderEntry,
+	totalSize uint64,
+	leaseDays int,
+) []StorageContractProviderEntry {
+	if len(existing) == 0 {
+		return desired
+	}
+	merged := make([]StorageContractProviderEntry, 0, len(existing)+len(desired))
+	seen := make(map[string]struct{}, len(existing)+len(desired))
+
+	// Keep existing entries with their on-chain (MaxSpan, RatePerMB) so proof state is not reset.
+	for _, ex := range existing {
+		if len(ex.Key) != 32 {
+			continue
+		}
+		keyHex := hex.EncodeToString(ex.Key)
+		rateNano := bigIntToUint64(ex.RatePerMB.Nano())
+		est := EstimateLeaseCostNanoton(int64(totalSize), leaseDays, rateNano)
+		merged = append(merged, StorageContractProviderEntry{
+			ProviderKeyHex:       keyHex,
+			MaxSpan:              ex.MaxSpan,
+			RatePerMBDayNanoton:  rateNano,
+			EstimatedCostNanoton: est,
+		})
+		seen[keyHex] = struct{}{}
+	}
+	for _, d := range desired {
+		keyHex := strings.ToLower(strings.TrimSpace(d.ProviderKeyHex))
+		if _, exists := seen[keyHex]; exists {
+			continue
+		}
+		seen[keyHex] = struct{}{}
+		merged = append(merged, d)
+	}
+	return merged
+}
+
+func (c *Client) mergeOnChainContractProviders(
+	ctx context.Context,
+	bagIDHex, rootHashHex string,
+	totalSize uint64,
+	pieceSize uint32,
+	ownerAddr *tonaddress.Address,
+	desired []StorageContractProviderEntry,
+	leaseDays int,
+	globalConfig string,
+) []StorageContractProviderEntry {
+	fetcher := c.FetchContractProviders
+	if fetcher == nil {
+		if strings.TrimSpace(globalConfig) == "" {
+			return desired
+		}
+		fetcher = fetchOnChainContractProviders
+	}
+	contractAddr, err := DeriveStorageContractV1Address(bagIDHex, rootHashHex, totalSize, pieceSize, ownerAddr)
+	if err != nil {
+		return desired
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, c.probeTimeout())
+	defer cancel()
+	existing, err := fetcher(fetchCtx, contractAddr, globalConfig)
+	if err != nil || len(existing) == 0 {
+		return desired
+	}
+	return MergeStorageContractProviders(existing, desired, totalSize, leaseDays)
+}
+
+func DeriveStorageContractV1Address(
+	bagIDHex, rootHashHex string,
+	totalSize uint64,
+	pieceSize uint32,
+	ownerAddr *tonaddress.Address,
+) (*tonaddress.Address, error) {
+	if ownerAddr == nil {
+		return nil, errors.New("owner address is required")
+	}
+	bagBytes, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(bagIDHex)))
+	if err != nil || len(bagBytes) != 32 {
+		return nil, fmt.Errorf("invalid bag_id %q", bagIDHex)
+	}
+	rootBytes, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(rootHashHex)))
+	if err != nil || len(rootBytes) != 32 {
+		return nil, fmt.Errorf("invalid root_hash %q", rootHashHex)
+	}
+	addr, _, _, err := contract.PrepareV1DeployData(bagBytes, rootBytes, totalSize, pieceSize, ownerAddr, nil)
+	if err != nil {
+		return nil, err
+	}
+	return addr, nil
+}
+
+func fetchOnChainContractProviders(ctx context.Context, contractAddr *tonaddress.Address, globalConfig string) ([]contract.ProviderDataV1, error) {
+	pool, api, _, err := dns.ConnectLiteClient(ctx, dns.ResolveOptions{GlobalConfig: globalConfig, Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Stop()
+
+	stickyCtx := pool.StickyContext(ctx)
+	master, err := api.CurrentMasterchainInfo(stickyCtx)
+	if err != nil {
+		return nil, err
+	}
+	providers, _, err := contract.GetProvidersV1(stickyCtx, api, master, contractAddr)
+	if err != nil {
+		return nil, err
+	}
+	return providers, nil
+}
+
+func InspectStorageContractV1(ctx context.Context, contractAddrStr string, opts dns.ResolveOptions) (*OnChainContractStatus, error) {
+	contractAddr, err := dns.ValidateTONAddress(contractAddrStr)
+	if err != nil {
+		return nil, err
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = dns.DefaultResolveTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	pool, api, _, err := dns.ConnectLiteClient(reqCtx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Stop()
+
+	stickyCtx := pool.StickyContext(reqCtx)
+	master, err := api.CurrentMasterchainInfo(stickyCtx)
+	if err != nil {
+		return nil, fmt.Errorf("get masterchain info: %w", err)
+	}
+
+	out := &OnChainContractStatus{
+		ContractAddress: contractAddr.Bounce(true).String(),
+	}
+
+	providers, balance, err := contract.GetProvidersV1(stickyCtx, api, master, contractAddr)
+	if err != nil {
+		if errors.Is(err, contract.ErrNotDeployed) {
+			return out, nil
+		}
+		return nil, err
+	}
+	out.Deployed = true
+	out.BalanceNanoton = bigIntToUint64(balance.Nano())
+
+	info, infoErr := contract.GetStorageInfoV1(stickyCtx, api, master, contractAddr)
+	if infoErr == nil && info != nil {
+		out.BagID = hex.EncodeToString(info.TorrentHash)
+		out.RootHash = hex.EncodeToString(info.MerkleHash)
+		out.TotalSize = info.Size
+		out.PieceSize = info.ChunkSize
+		if info.OwnerAddr != nil {
+			out.OwnerAddress = info.OwnerAddr.String()
+		}
+	}
+
+	var dailyBurn uint64
+	out.Providers = make([]OnChainProviderStatus, 0, len(providers))
+	for _, pr := range providers {
+		rateNano := bigIntToUint64(pr.RatePerMB.Nano())
+		if out.TotalSize > 0 {
+			dailyBurn = addUint64Saturating(dailyBurn, EstimateLeaseCostNanoton(int64(out.TotalSize), 1, rateNano))
+		} else {
+			dailyBurn = addUint64Saturating(dailyBurn, rateNano)
+		}
+		out.Providers = append(out.Providers, OnChainProviderStatus{
+			ProviderKeyHex:   hex.EncodeToString(pr.Key),
+			RatePerMBNanoton: rateNano,
+			MaxSpanSec:       pr.MaxSpan,
+			LastProofAt:      pr.LastProofAt.UTC().Unix(),
+			ByteToProof:      pr.ByteToProof,
+			Nonce:            pr.Nonce,
+		})
+	}
+	out.DailyBurnNanoton = dailyBurn
+	if dailyBurn > 0 && out.BalanceNanoton > 0 {
+		out.EstimatedDaysLeft = float64(out.BalanceNanoton) / float64(dailyBurn)
+	}
+	return out, nil
 }
 
 func BuildStorageContractPayload(
@@ -494,6 +826,7 @@ func (c *Client) checkTONLeaseHealth(
 	nowUnix int64,
 	renewBefore time.Duration,
 	globalConfig string,
+	sharedTr TONProviderTransport,
 ) LeaseHealth {
 	lh := LeaseHealth{
 		Mode:        ModeTONProvider,
@@ -517,7 +850,10 @@ func (c *Client) checkTONLeaseHealth(
 		return lh
 	}
 
-	tr := c.TONTransport
+	tr := sharedTr
+	if tr == nil {
+		tr = c.TONTransport
+	}
 	var closeTr func()
 	if tr == nil {
 		adnlTr, err := NewADNLProviderTransport(ctx, globalConfig)

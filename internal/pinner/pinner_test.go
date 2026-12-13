@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-storage-provider/pkg/contract"
 	"github.com/xssnick/tonutils-storage-provider/pkg/transport"
 
 	"github.com/Aloeidae/ton-pages/internal/bag"
@@ -354,5 +357,60 @@ func TestStateAndStatusHealthChecks(t *testing.T) {
 	})
 	if degradedReport.Healthy || degradedReport.DegradedBags != 1 {
 		t.Fatalf("expected degraded status when replica offline, got %+v", degradedReport)
+	}
+}
+
+func TestMergeExistingOnChainStorageContractV1Providers(t *testing.T) {
+	m, bagDir := buildTestBag(t)
+	existingKeyHex := strings.Repeat("aa", 32)
+	existingKeyBytes, _ := hex.DecodeString(existingKeyHex)
+	newKeyHex := strings.Repeat("bb", 32)
+	ownerAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+
+	mockTr := NewMockTONProviderTransport()
+	mockTr.Rates[newKeyHex] = &transport.StorageRatesResponse{
+		Available:        true,
+		RatePerMBDay:     big.NewInt(2_000_000).Bytes(),
+		MinBounty:        big.NewInt(1_000_000).Bytes(),
+		SpaceAvailableMB: 1024,
+		MinSpan:          3600,
+		MaxSpan:          86400,
+	}
+
+	client := NewClient(5 * time.Second)
+	client.TONTransport = mockTr
+	client.FetchContractProviders = func(_ context.Context, _ *address.Address, _ string) ([]contract.ProviderDataV1, error) {
+		return []contract.ProviderDataV1{
+			{
+				Key:       existingKeyBytes,
+				MaxSpan:   43200,
+				RatePerMB: tlb.FromNanoTON(big.NewInt(1_500_000)),
+			},
+		}, nil
+	}
+
+	res, err := client.Pin(context.Background(), PinOptions{
+		BagID:        m.BagID,
+		BagDir:       bagDir,
+		RootHash:     m.RootHash,
+		PieceSize:    m.ChunkSize,
+		TotalSize:    m.TotalSize,
+		ChunkCount:   m.ChunkCount,
+		Providers:    []string{"provider:" + newKeyHex},
+		Replicas:     1,
+		LeaseDays:    30,
+		OwnerAddress: ownerAddr,
+	})
+	if err != nil {
+		t.Fatalf("Pin with existing on-chain provider merge: %v", err)
+	}
+	if res.StorageContract == nil || len(res.StorageContract.Providers) != 2 {
+		t.Fatalf("expected 2 merged providers in storage contract, got %+v", res.StorageContract)
+	}
+	if res.StorageContract.Providers[0].ProviderKeyHex != existingKeyHex || res.StorageContract.Providers[0].MaxSpan != 43200 {
+		t.Fatalf("existing on-chain provider was not preserved: %+v", res.StorageContract.Providers[0])
+	}
+	if res.StorageContract.Providers[1].ProviderKeyHex != newKeyHex {
+		t.Fatalf("new provider missing after merge: %+v", res.StorageContract.Providers[1])
 	}
 }

@@ -9,17 +9,29 @@ inputs:
     description: "Target .ton domain (for example myapp.ton)"
     required: true
   providers:
-    description: "Comma-separated TON Storage provider keys (64-hex or provider:<hex>) or HTTP gateway URLs"
+    description: "Comma-separated TON Storage provider keys (64-hex, ton://<hex>, or provider:<hex>), HTTP gateway URLs, or 'auto' to discover live mainnet providers"
     required: false
     default: ""
   owner-address:
     description: "TON wallet address owning the Storage V1 contract (required for native TON Storage provider keys)"
     required: false
     default: ""
+  dns-address:
+    description: "Optional explicit .ton DNS NFT contract address (EQ...); auto-resolved when global-config or liteserver is set"
+    required: false
+    default: ""
   replicas:
     description: "Minimum independent storage provider replicas"
     required: false
     default: "2"
+  lease-days:
+    description: "Storage lease duration in days for native TON Storage providers"
+    required: false
+    default: "30"
+  audit:
+    description: "Run ton-pages audit preflight check before deploying (true/false)"
+    required: false
+    default: "false"
   spa:
     description: "Enable SPA fallback routing to index.html (true/false)"
     required: false
@@ -115,32 +127,38 @@ runs:
         bin_path="${RUNNER_TEMP_DIR}/ton-pages${ext}"
 
         if curl -fsSL "${base_url}/${asset}" -o "$bin_path"; then
-          if curl -fsSL "${base_url}/checksums.txt" -o "${RUNNER_TEMP_DIR}/checksums.txt"; then
-            expected="$(awk -v f="$asset" '$2 == f { print $1 }' "${RUNNER_TEMP_DIR}/checksums.txt")"
-            if [ -n "$expected" ]; then
-              if command -v sha256sum >/dev/null 2>&1; then
-                actual="$(sha256sum "$bin_path" | awk '{ print $1 }')"
-              else
-                actual="$(shasum -a 256 "$bin_path" | awk '{ print $1 }')"
-              fi
-              if [ "$expected" != "$actual" ]; then
-                echo "Checksum mismatch for ${asset}; falling back to source build."
-                rm -f "$bin_path"
-                exit 0
-              fi
-            fi
+          if ! curl -fsSL "${base_url}/checksums.txt" -o "${RUNNER_TEMP_DIR}/checksums.txt" || [ ! -s "${RUNNER_TEMP_DIR}/checksums.txt" ]; then
+            echo "Could not download checksums.txt for ${ACTION_REF}; falling back to source build."
+            rm -f "$bin_path"
+            exit 0
+          fi
+          expected="$(awk -v f="$asset" '$2 == f { print $1 }' "${RUNNER_TEMP_DIR}/checksums.txt")"
+          if [ -z "$expected" ]; then
+            echo "No checksum entry for ${asset} in checksums.txt; falling back to source build."
+            rm -f "$bin_path"
+            exit 0
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$bin_path" | awk '{ print $1 }')"
+          else
+            actual="$(shasum -a 256 "$bin_path" | awk '{ print $1 }')"
+          fi
+          if [ "$expected" != "$actual" ]; then
+            echo "Checksum mismatch for ${asset}; falling back to source build."
+            rm -f "$bin_path"
+            exit 0
           fi
           chmod +x "$bin_path"
           echo "bin-path=${bin_path}" >> "$GITHUB_OUTPUT"
           echo "downloaded=true" >> "$GITHUB_OUTPUT"
-          echo "Downloaded prebuilt ${asset} for ${ACTION_REF}."
+          echo "Downloaded and verified prebuilt ${asset} for ${ACTION_REF}."
         else
           echo "Prebuilt binary ${asset} not found for ${ACTION_REF}; falling back to source build."
         fi
 
     - name: Set up Go
       if: steps.download.outputs.downloaded != 'true'
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ inputs.go-version }}
 
@@ -170,7 +188,10 @@ runs:
         INPUT_DOMAIN: ${{ inputs.domain }}
         INPUT_PROVIDERS: ${{ inputs.providers }}
         INPUT_OWNER_ADDRESS: ${{ inputs.owner-address }}
+        INPUT_DNS_ADDRESS: ${{ inputs.dns-address }}
         INPUT_REPLICAS: ${{ inputs.replicas }}
+        INPUT_LEASE_DAYS: ${{ inputs.lease-days }}
+        INPUT_AUDIT: ${{ inputs.audit }}
         INPUT_SPA: ${{ inputs.spa }}
         INPUT_VERIFY_URL: ${{ inputs.verify-url }}
         INPUT_GLOBAL_CONFIG: ${{ inputs.global-config }}
@@ -179,12 +200,18 @@ runs:
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
       run: |
         set -euo pipefail
-        args=(deploy --dir "$INPUT_DIR" --domain "$INPUT_DOMAIN" --replicas "$INPUT_REPLICAS" --json)
+        if [ "$INPUT_AUDIT" = "true" ]; then
+          "$BIN_PATH" audit "$INPUT_DIR" --strict
+        fi
+        args=(deploy --dir "$INPUT_DIR" --domain "$INPUT_DOMAIN" --replicas "$INPUT_REPLICAS" --lease-days "$INPUT_LEASE_DAYS" --json)
         if [ -n "$INPUT_PROVIDERS" ]; then
           args+=(--providers "$INPUT_PROVIDERS")
         fi
         if [ -n "$INPUT_OWNER_ADDRESS" ]; then
           args+=(--owner-address "$INPUT_OWNER_ADDRESS")
+        fi
+        if [ -n "$INPUT_DNS_ADDRESS" ]; then
+          args+=(--dns-address "$INPUT_DNS_ADDRESS")
         fi
         if [ "$INPUT_SPA" = "true" ]; then
           args+=(--spa)

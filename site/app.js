@@ -25,22 +25,32 @@
     var replicas = Math.max(1, parseInt(els.replicas.value, 10) || 2);
     var native = els.mode.value === 'ton-storage-provider';
     var providers = native
-      ? 'ton://provider-1,ton://provider-2,ton://provider-3'
+      ? 'auto'
       : 'https://p1.example.ton,https://p2.example.ton';
 
-    var lines = [
-      'ton-pages pack --dir ' + dir + ' --out .ton-pages/bag' + (els.spa.checked ? ' --spa' : ''),
-      'ton-pages seed --bag .ton-pages/bag --until-synced --providers ' + providers,
-      'ton-pages deploy \\',
-      '  --dir ' + dir + ' \\',
-      '  --domain ' + domain + ' \\',
-      '  --providers ' + providers + ' \\',
-      '  --replicas ' + replicas + ' \\'
-    ];
-
-    if (native) {
-      lines.push('  --owner-address $TON_OWNER_ADDRESS \\');
-    }
+    var lines = native
+      ? [
+          '# One-command interactive publish (pack, audit, discover providers, seed, 1-tap TonConnect):',
+          'ton-pages publish ' + dir + ' ' + domain + ' --providers auto --replicas ' + replicas + (els.spa.checked ? ' --spa' : ''),
+          '',
+          '# Or scripted CI deploy:',
+          'ton-pages audit ' + dir,
+          'ton-pages deploy \\',
+          '  --dir ' + dir + ' \\',
+          '  --domain ' + domain + ' \\',
+          '  --providers auto \\',
+          '  --replicas ' + replicas + ' \\',
+          '  --owner-address $TON_OWNER_ADDRESS \\'
+        ]
+      : [
+          'ton-pages audit ' + dir,
+          'ton-pages pack --dir ' + dir + ' --out .ton-pages/bag' + (els.spa.checked ? ' --spa' : ''),
+          'ton-pages deploy \\',
+          '  --dir ' + dir + ' \\',
+          '  --domain ' + domain + ' \\',
+          '  --providers ' + providers + ' \\',
+          '  --replicas ' + replicas + ' \\'
+        ];
     if (els.spa.checked) {
       lines.push('  --spa \\');
     }
@@ -59,11 +69,11 @@
 
     var lines = [
       '- name: Deploy to TON Sites',
-      '  uses: Aloeidae/ton-pages@v0.2.0',
+      '  uses: Aloeidae/ton-pages@v0.3.0',
       '  with:',
       '    dir: ' + dir,
       '    domain: ' + domain,
-      '    providers: ${{ secrets.TON_STORAGE_PROVIDERS }}',
+      '    providers: ' + (native ? 'auto' : '${{ secrets.TON_STORAGE_PROVIDERS }}'),
       '    replicas: "' + replicas + '"',
       '    spa: "' + (els.spa.checked ? 'true' : 'false') + '"'
     ];

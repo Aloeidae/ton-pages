@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,8 +21,10 @@ import (
 
 	tonaddress "github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/adnl"
+	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/keys"
+	"github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-storage/storage"
 
@@ -35,11 +39,15 @@ const (
 	DefaultPollInterval = 5 * time.Second
 	DefaultMinReplicas  = 1
 	DefaultTimeout      = 10 * time.Second
+
+	ModeDHTInbound  = "dht-inbound"
+	ModeNATOutbound = "nat-outbound"
 )
 
 type Options struct {
 	BagDir       string
 	ListenAddr   string
+	PublicIP     string
 	GlobalConfig string
 	Duration     time.Duration
 	UntilSynced  bool
@@ -48,6 +56,14 @@ type Options struct {
 	MinReplicas  int
 	PollInterval time.Duration
 	Timeout      time.Duration
+}
+
+type SwarmOptions struct {
+	BagDir       string
+	ListenAddr   string
+	PublicIP     string
+	GlobalConfig string
+	Providers    []string
 }
 
 type ProviderSyncStatus struct {
@@ -66,6 +82,8 @@ type Result struct {
 	TotalSize      int64                `json:"total_size"`
 	PieceCount     int64                `json:"piece_count"`
 	ListenAddr     string               `json:"listen_addr"`
+	PublicAddr     string               `json:"public_addr,omitempty"`
+	Mode           string               `json:"mode,omitempty"`
 	ADNLID         string               `json:"adnl_id"`
 	UntilSynced    bool                 `json:"until_synced"`
 	Synced         bool                 `json:"synced"`
@@ -86,7 +104,13 @@ type SwarmHandle interface {
 	Close()
 }
 
+type SwarmReachability interface {
+	ReachabilityMode() string
+	PublicAddr() string
+}
+
 type SwarmStarter func(ctx context.Context, bagDir, listenAddr, globalConfig string) (SwarmHandle, *LoadedBag, error)
+type SwarmOptionsStarter func(ctx context.Context, opts SwarmOptions) (SwarmHandle, *LoadedBag, error)
 
 type SyncChecker interface {
 	CheckProvider(ctx context.Context, bagID string, totalSize int64, provider string) ProviderSyncStatus
@@ -102,13 +126,14 @@ type LoadedBag struct {
 }
 
 type Runner struct {
-	StartSwarm  SwarmStarter
-	SyncChecker SyncChecker
+	StartSwarm            SwarmStarter
+	StartSwarmWithOptions SwarmOptionsStarter
+	SyncChecker           SyncChecker
 }
 
 func NewRunner() *Runner {
 	return &Runner{
-		StartSwarm: StartADNLSwarm,
+		StartSwarmWithOptions: StartADNLSwarmWithOptions,
 	}
 }
 
@@ -160,13 +185,31 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("--min-replicas (%d) exceeds provided providers (%d)", minReplicas, len(providers))
 	}
 
-	starter := r.StartSwarm
-	if starter == nil {
-		starter = StartADNLSwarm
-	}
-
 	start := time.Now()
-	handle, loaded, err := starter(ctx, bagDir, listenAddr, opts.GlobalConfig)
+	var (
+		handle SwarmHandle
+		loaded *LoadedBag
+		err    error
+	)
+	if r.StartSwarmWithOptions != nil {
+		handle, loaded, err = r.StartSwarmWithOptions(ctx, SwarmOptions{
+			BagDir:       bagDir,
+			ListenAddr:   listenAddr,
+			PublicIP:     opts.PublicIP,
+			GlobalConfig: opts.GlobalConfig,
+			Providers:    providers,
+		})
+	} else if r.StartSwarm != nil {
+		handle, loaded, err = r.StartSwarm(ctx, bagDir, listenAddr, opts.GlobalConfig)
+	} else {
+		handle, loaded, err = StartADNLSwarmWithOptions(ctx, SwarmOptions{
+			BagDir:       bagDir,
+			ListenAddr:   listenAddr,
+			PublicIP:     opts.PublicIP,
+			GlobalConfig: opts.GlobalConfig,
+			Providers:    providers,
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -181,6 +224,10 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		ADNLID:      handle.ADNLID(),
 		UntilSynced: opts.UntilSynced,
 		MinReplicas: minReplicas,
+	}
+	if reach, ok := handle.(SwarmReachability); ok {
+		res.Mode = reach.ReachabilityMode()
+		res.PublicAddr = reach.PublicAddr()
 	}
 
 	if !opts.UntilSynced {
@@ -362,19 +409,62 @@ func LoadPackedBag(bagDir string, connector storage.NetConnector) (*LoadedBag, e
 }
 
 type adnlSwarmHandle struct {
-	priv       ed25519.PrivateKey
-	adnlID     string
-	listenAddr string
-	gate       *adnl.Gateway
-	dht        *dht.Client
-	srv        *storage.Server
-	torrent    *storage.Torrent
-	store      *MemBagStorage
-	closed     atomic.Bool
+	priv        ed25519.PrivateKey
+	adnlID      string
+	listenAddr  string
+	publicAddr  string
+	mode        string
+	gate        *adnl.Gateway
+	dht         *dht.Client
+	srv         *storage.Server
+	torrent     *storage.Torrent
+	store       *MemBagStorage
+	overlayID   []byte
+	dialCancel  context.CancelFunc
+	dialWG      sync.WaitGroup
+	providersMu sync.RWMutex
+	providers   []string
+	closed      atomic.Bool
+}
+
+func ResolvePublicIP(listenAddr, explicitPublicIP string) (net.IP, error) {
+	if raw := strings.TrimSpace(explicitPublicIP); raw != "" {
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.IsUnspecified() {
+			return nil, fmt.Errorf("invalid --public-ip %q: expected a routable IPv4 or IPv6 address", raw)
+		}
+		return ip, nil
+	}
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return nil, nil
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
+		return ip, nil
+	}
+	return nil, nil
 }
 
 func StartADNLSwarm(ctx context.Context, bagDir, listenAddr, globalConfig string) (SwarmHandle, *LoadedBag, error) {
-	cfg, err := dns.LoadGlobalConfig(ctx, globalConfig)
+	return StartADNLSwarmWithOptions(ctx, SwarmOptions{
+		BagDir:       bagDir,
+		ListenAddr:   listenAddr,
+		GlobalConfig: globalConfig,
+	})
+}
+
+func StartADNLSwarmWithOptions(ctx context.Context, opts SwarmOptions) (SwarmHandle, *LoadedBag, error) {
+	listenAddr := strings.TrimSpace(opts.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = DefaultListenAddr
+	}
+	pubIP, err := ResolvePublicIP(listenAddr, opts.PublicIP)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cfg, err := dns.LoadGlobalConfig(ctx, opts.GlobalConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -384,10 +474,48 @@ func StartADNLSwarm(ctx context.Context, bagDir, listenAddr, globalConfig string
 		return nil, nil, fmt.Errorf("generate ephemeral adnl key: %w", err)
 	}
 
-	gate := adnl.NewGateway(priv)
+	var boundMu sync.Mutex
+	var boundAddr *net.UDPAddr
+	captureListener := func(addr string) (net.PacketConn, error) {
+		conn, lErr := adnl.DefaultListener(addr)
+		if lErr != nil {
+			return nil, lErr
+		}
+		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			boundMu.Lock()
+			boundAddr = ua
+			boundMu.Unlock()
+		}
+		return conn, nil
+	}
+
+	gate := adnl.NewGatewayWithNetManager(priv, adnl.NewSingleNetReader(captureListener))
 	if err := gate.StartServer(listenAddr); err != nil {
 		zeroBytes(priv)
 		return nil, nil, fmt.Errorf("start adnl server on %s: %w", listenAddr, err)
+	}
+
+	actualListen := listenAddr
+	var boundPort int
+	boundMu.Lock()
+	if boundAddr != nil {
+		actualListen = boundAddr.String()
+		boundPort = boundAddr.Port
+	}
+	boundMu.Unlock()
+
+	mode := ModeNATOutbound
+	publicAddrStr := ""
+	if pubIP != nil && boundPort > 0 {
+		adnlAddr, addrErr := adnladdr.NewAddress(pubIP, int32(boundPort))
+		if addrErr != nil {
+			_ = gate.Close()
+			zeroBytes(priv)
+			return nil, nil, fmt.Errorf("configure public ADNL address %s:%d: %w", pubIP, boundPort, addrErr)
+		}
+		gate.SetAddressList([]adnladdr.Address{adnlAddr})
+		mode = ModeDHTInbound
+		publicAddrStr = net.JoinHostPort(pubIP.String(), strconv.Itoa(boundPort))
 	}
 
 	dhtClient, err := dht.NewClientFromConfig(gate, cfg)
@@ -401,7 +529,7 @@ func StartADNLSwarm(ctx context.Context, bagDir, listenAddr, globalConfig string
 	srv := storage.NewServer(dhtClient, gate, priv, serverMode, 4)
 	conn := storage.NewConnector(srv)
 
-	loaded, err := LoadPackedBag(bagDir, conn)
+	loaded, err := LoadPackedBag(opts.BagDir, conn)
 	if err != nil {
 		srv.Stop()
 		dhtClient.Close()
@@ -419,20 +547,109 @@ func StartADNLSwarm(ctx context.Context, bagDir, listenAddr, globalConfig string
 		return nil, nil, fmt.Errorf("start seeding torrent: %w", err)
 	}
 
-	return &adnlSwarmHandle{
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	h := &adnlSwarmHandle{
 		priv:       priv,
 		adnlID:     hex.EncodeToString(gate.GetID()),
-		listenAddr: listenAddr,
+		listenAddr: actualListen,
+		publicAddr: publicAddrStr,
+		mode:       mode,
 		gate:       gate,
 		dht:        dhtClient,
 		srv:        srv,
 		torrent:    loaded.Torrent,
 		store:      loaded.Store,
-	}, loaded, nil
+		overlayID:  loaded.OverlayID,
+		dialCancel: dialCancel,
+		providers:  dedupeStrings(opts.Providers),
+	}
+
+	h.dialWG.Add(1)
+	go func() {
+		defer h.dialWG.Done()
+		h.outboundDialLoop(dialCtx)
+	}()
+
+	return h, loaded, nil
 }
 
-func (h *adnlSwarmHandle) ADNLID() string     { return h.adnlID }
-func (h *adnlSwarmHandle) ListenAddr() string { return h.listenAddr }
+func (h *adnlSwarmHandle) ADNLID() string           { return h.adnlID }
+func (h *adnlSwarmHandle) ListenAddr() string       { return h.listenAddr }
+func (h *adnlSwarmHandle) PublicAddr() string       { return h.publicAddr }
+func (h *adnlSwarmHandle) ReachabilityMode() string { return h.mode }
+
+func (h *adnlSwarmHandle) outboundDialLoop(ctx context.Context) {
+	h.dialPeersOnce(ctx)
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.dialPeersOnce(ctx)
+		}
+	}
+}
+
+func (h *adnlSwarmHandle) dialPeersOnce(ctx context.Context) {
+	if h.dht == nil || h.srv == nil || h.torrent == nil {
+		return
+	}
+
+	h.providersMu.RLock()
+	specs := append([]string(nil), h.providers...)
+	h.providersMu.RUnlock()
+
+	for _, spec := range specs {
+		if ctx.Err() != nil {
+			return
+		}
+		keyBytes, _, ok := pinner.ParseTONProviderKey(spec)
+		if !ok {
+			continue
+		}
+		adnlID, err := tl.Hash(keys.PublicKeyED25519{Key: keyBytes})
+		if err != nil || h.srv.GetPeerIfActive(adnlID) != nil {
+			continue
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		addrList, pubKey, findErr := h.dht.FindAddresses(lookupCtx, adnlID)
+		cancel()
+		if findErr != nil || addrList == nil || len(addrList.Addresses) == 0 {
+			continue
+		}
+		node := &overlay.Node{
+			ID:      keys.PublicKeyED25519{Key: pubKey},
+			Overlay: h.overlayID,
+		}
+		dialCtx, dCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = h.srv.ConnectToNode(dialCtx, h.torrent, node, addrList)
+		dCancel()
+	}
+
+	// Discover any overlay peers (providers or proxies fetching this bag) and dial them outbound.
+	findCtx, fCancel := context.WithTimeout(ctx, 8*time.Second)
+	nodesList, _, err := h.dht.FindOverlayNodes(findCtx, h.torrent.BagID)
+	fCancel()
+	if err != nil || nodesList == nil {
+		return
+	}
+	selfID := h.gate.GetID()
+	for i := range nodesList.List {
+		if ctx.Err() != nil {
+			return
+		}
+		node := nodesList.List[i]
+		nodeID, hashErr := tl.Hash(node.ID)
+		if hashErr != nil || bytes.Equal(nodeID, selfID) || h.srv.GetPeerIfActive(nodeID) != nil {
+			continue
+		}
+		dialCtx, dCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = h.srv.ConnectToNode(dialCtx, h.torrent, &node, nil)
+		dCancel()
+	}
+}
 
 func (h *adnlSwarmHandle) Stats() (uint64, int) {
 	var uploaded uint64
@@ -448,6 +665,10 @@ func (h *adnlSwarmHandle) Close() {
 	if !h.closed.CompareAndSwap(false, true) {
 		return
 	}
+	if h.dialCancel != nil {
+		h.dialCancel()
+	}
+	h.dialWG.Wait()
 	if h.torrent != nil {
 		h.torrent.Stop()
 		h.torrent.Wait()
@@ -801,11 +1022,19 @@ func (f localFileRef) CreateReader() (io.ReaderAt, func() error, error) {
 }
 
 func safeJoin(root, rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("path contains null byte: %q", rel)
+	}
 	clean := filepath.Clean(filepath.FromSlash(rel))
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+	if filepath.VolumeName(clean) != "" || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path escapes root: %q", rel)
 	}
-	return filepath.Join(root, clean), nil
+	joined := filepath.Join(root, clean)
+	relCheck, err := filepath.Rel(root, joined)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root: %q", rel)
+	}
+	return joined, nil
 }
 
 func dedupeStrings(in []string) []string {

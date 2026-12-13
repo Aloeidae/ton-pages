@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -89,14 +90,35 @@ func TestBuildUpdatePlanBOCParityWithTonutilsGo(t *testing.T) {
 	if plan.SiteRecord == nil || plan.SiteRecord.CategoryKeyHex != SiteCategoryHex() {
 		t.Fatalf("expected site record with site category key")
 	}
-	if plan.SiteStorageRecord == nil || plan.SiteStorageRecord.CategoryKeyHex != SiteCategoryHex() {
+	if plan.SiteStorageRecord != nil {
+		t.Fatalf("expected site_storage_record to be nil when site_adnl is explicitly set")
+	}
+
+	// Build a second plan without site_adnl to verify SiteStorageRecord (0x7473) is emitted.
+	storageOnlyPlan, err := BuildUpdatePlan(UpdateOptions{
+		Domain:            "MyApp.ton",
+		BagID:             bagID,
+		DNSAddress:        dnsAddr,
+		RegistryAddress:   regAddr,
+		WalletVersion:     "v5r1",
+		AmountNanoton:     75_000_000,
+		QueryID:           777,
+		IncludeTonConnect: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpdatePlan without site_adnl: %v", err)
+	}
+	if storageOnlyPlan.SiteStorageRecord == nil || storageOnlyPlan.SiteStorageRecord.CategoryKeyHex != SiteCategoryHex() {
 		t.Fatalf("expected site_storage_record with site category key")
+	}
+	if storageOnlyPlan.SiteRecord != nil {
+		t.Fatalf("expected site_record nil when site_adnl omitted")
 	}
 
 	for name, hexStr := range map[string]string{
 		"storage":      plan.StorageRecord.BOCHex,
 		"site":         plan.SiteRecord.BOCHex,
-		"site_storage": plan.SiteStorageRecord.BOCHex,
+		"site_storage": storageOnlyPlan.SiteStorageRecord.BOCHex,
 		"registry":     plan.RegistryMessage.BOCHex,
 	} {
 		raw, err := hex.DecodeString(hexStr)
@@ -123,7 +145,7 @@ func TestBuildUpdatePlanBOCParityWithTonutilsGo(t *testing.T) {
 			EndCell()).
 		EndCell()
 
-	gotSiteStorageRaw, _ := hex.DecodeString(plan.SiteStorageRecord.BOCHex)
+	gotSiteStorageRaw, _ := hex.DecodeString(storageOnlyPlan.SiteStorageRecord.BOCHex)
 	gotSiteStorageCell, err := ParseBOC(gotSiteStorageRaw)
 	if err != nil {
 		t.Fatalf("parse site storage boc: %v", err)
@@ -171,10 +193,27 @@ func TestBuildUpdatePlanBOCParityWithTonutilsGo(t *testing.T) {
 	}
 
 	if plan.TonConnect == nil || len(plan.TonConnect.Messages) != 3 {
-		t.Fatalf("expected 3 tonconnect messages (storage, site, registry), got %+v", plan.TonConnect)
+		t.Fatalf("expected 3 tonconnect messages (site, storage, registry), got %+v", plan.TonConnect)
+	}
+	if storageOnlyPlan.TonConnect == nil || len(storageOnlyPlan.TonConnect.Messages) != 3 {
+		t.Fatalf("expected 3 tonconnect messages (site_storage, storage, registry), got %+v", storageOnlyPlan.TonConnect)
 	}
 	if !strings.HasPrefix(plan.TonConnect.UniversalLink, "https://app.tonkeeper.com/transfer/"+dnsAddr+"?") {
 		t.Fatalf("unexpected universal link: %s", plan.TonConnect.UniversalLink)
+	}
+
+	// Verify TonConnectPayload serializes camelCase validUntil.
+	tcRaw, err := json.Marshal(plan.TonConnect)
+	if err != nil {
+		t.Fatalf("marshal tonconnect: %v", err)
+	}
+	if !strings.Contains(string(tcRaw), `"validUntil":`) || strings.Contains(string(tcRaw), `"valid_until"`) {
+		t.Fatalf("expected camelCase validUntil in TonConnectPayload JSON: %s", string(tcRaw))
+	}
+
+	// Verify missing DNS NFT address fails instead of falling back to bare domain name.
+	if _, err := BuildUpdatePlan(UpdateOptions{Domain: "myapp.ton", BagID: bagID}); err == nil {
+		t.Fatalf("expected error when DNSAddress and OnChain.NFTAddress are both empty")
 	}
 }
 
@@ -229,6 +268,15 @@ func TestParseDomainRecordsAndLiteserverSpec(t *testing.T) {
 	resStorageSite := ParseDomainRecords("static.ton", &tondns.Domain{Records: storageSiteDict})
 	if resStorageSite.SiteRecordType != "storage" || resStorageSite.SiteBagID != strings.Repeat("12", 32) || resStorageSite.EffectiveBagID() != strings.Repeat("12", 32) {
 		t.Fatalf("unexpected storage site record: %+v", resStorageSite)
+	}
+
+	// EffectiveBagID must prefer SiteBagID over StorageBagID to match Tonutils-Proxy and Tonnet-Browser.
+	both := &ResolvedDomain{
+		SiteBagID:    strings.Repeat("aa", 32),
+		StorageBagID: strings.Repeat("bb", 32),
+	}
+	if both.EffectiveBagID() != strings.Repeat("aa", 32) {
+		t.Fatalf("expected EffectiveBagID to prefer SiteBagID, got %s", both.EffectiveBagID())
 	}
 
 	addr, key, err := ParseLiteserverSpec("1.2.3.4:12345:abcDEF==")
@@ -341,11 +389,18 @@ func TestBuildAtomicBundleMessageOrderAndValidBOCs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAtomicBundle: %v", err)
 	}
-	if bundle.MessageCount != 3 || len(bundle.Messages) != 3 {
-		t.Fatalf("expected 3 messages (storage contract, dns, registry), got %d", len(bundle.Messages))
+	if bundle.MessageCount != 4 || len(bundle.Messages) != 4 {
+		t.Fatalf("expected 4 messages (storage contract, site dns, storage dns, registry), got %d", len(bundle.Messages))
 	}
 	if bundle.ValidUntil != 1_700_000_600 {
-		t.Fatalf("unexpected valid_until: %d", bundle.ValidUntil)
+		t.Fatalf("unexpected validUntil: %d", bundle.ValidUntil)
+	}
+	bundleJSON, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatalf("marshal atomic bundle: %v", err)
+	}
+	if !strings.Contains(string(bundleJSON), `"validUntil":1700000600`) || strings.Contains(string(bundleJSON), `"valid_until"`) {
+		t.Fatalf("expected camelCase validUntil in AtomicBundle JSON: %s", string(bundleJSON))
 	}
 
 	// Message 0 must be Storage Contract V1 deploy with stateInit + valid body BoC.
@@ -357,17 +412,19 @@ func TestBuildAtomicBundleMessageOrderAndValidBOCs(t *testing.T) {
 		t.Fatalf("message 0 stateInit is not a valid BoC: err=%v", err)
 	}
 
-	// Message 1 must be .ton DNS storage record update (no stateInit).
-	if bundle.Messages[1].Address != dnsAddr || bundle.Messages[1].StateInit != "" {
-		t.Fatalf("message 1 must target DNS address without stateInit: %+v", bundle.Messages[1])
-	}
-	if bundle.Messages[1].Payload != plan.StorageRecord.BOCBase64 {
-		t.Fatalf("message 1 payload mismatch")
+	// Message 1 must be .ton DNS site storage record update (0x7473).
+	if bundle.Messages[1].Address != dnsAddr || bundle.Messages[1].StateInit != "" || bundle.Messages[1].Payload != plan.SiteStorageRecord.BOCBase64 {
+		t.Fatalf("message 1 must target DNS address with site storage payload: %+v", bundle.Messages[1])
 	}
 
-	// Message 2 must be PagesRegistry DeployRelease message.
-	if bundle.Messages[2].Address != regAddr || bundle.Messages[2].Payload != plan.RegistryMessage.BOCBase64 {
-		t.Fatalf("message 2 must target PagesRegistry: %+v", bundle.Messages[2])
+	// Message 2 must be .ton DNS storage record update.
+	if bundle.Messages[2].Address != dnsAddr || bundle.Messages[2].StateInit != "" || bundle.Messages[2].Payload != plan.StorageRecord.BOCBase64 {
+		t.Fatalf("message 2 must target DNS address with storage payload: %+v", bundle.Messages[2])
+	}
+
+	// Message 3 must be PagesRegistry DeployRelease message.
+	if bundle.Messages[3].Address != regAddr || bundle.Messages[3].Payload != plan.RegistryMessage.BOCBase64 {
+		t.Fatalf("message 3 must target PagesRegistry: %+v", bundle.Messages[3])
 	}
 
 	for i, msg := range bundle.Messages {
@@ -380,13 +437,13 @@ func TestBuildAtomicBundleMessageOrderAndValidBOCs(t *testing.T) {
 		}
 	}
 
-	// Without registry address, bundle should have exactly 2 messages.
+	// Without registry address, bundle should have exactly 3 messages (contract, site dns, storage dns).
 	bundleNoReg, err := BuildAtomicBundle(storageMsg, plan, false, fixedNow)
 	if err != nil {
 		t.Fatalf("BuildAtomicBundle without registry: %v", err)
 	}
-	if bundleNoReg.MessageCount != 2 || len(bundleNoReg.Messages) != 2 {
-		t.Fatalf("expected 2 messages without registry, got %d", len(bundleNoReg.Messages))
+	if bundleNoReg.MessageCount != 3 || len(bundleNoReg.Messages) != 3 {
+		t.Fatalf("expected 3 messages without registry, got %d", len(bundleNoReg.Messages))
 	}
 }
 
@@ -404,6 +461,9 @@ func TestRawDNSAddressNormalizationAndOnChainNFTFallback(t *testing.T) {
 	gotEQ, err := FormatBounceableAddress(rawNFT)
 	if err != nil || gotEQ != wantEQ {
 		t.Fatalf("FormatBounceableAddress = %q err=%v, want %q", gotEQ, err, wantEQ)
+	}
+	if !AddressesEqual(rawNFT, wantEQ) || !AddressesEqual(wantEQ, parsedRaw.Bounce(false).String()) {
+		t.Fatalf("AddressesEqual failed across raw/EQ/UQ forms")
 	}
 
 	// Verify non-bounceable UQ input is also normalized to bounceable EQ for contract target.

@@ -163,9 +163,10 @@ type pinAPIResponse struct {
 }
 
 type Client struct {
-	HTTPClient   *http.Client
-	TONTransport TONProviderTransport
-	Now          func() time.Time
+	HTTPClient             *http.Client
+	TONTransport           TONProviderTransport
+	FetchContractProviders ContractProvidersFetcher
+	Now                    func() time.Time
 }
 
 func NewClient(timeout time.Duration) *Client {
@@ -574,6 +575,21 @@ func (c *Client) CheckBagStatus(ctx context.Context, rawURL, bagID string) (BagR
 }
 
 func (c *Client) CheckBagHealth(ctx context.Context, bs BagState, opts StatusOptions) BagHealth {
+	tr := c.TONTransport
+	var closeTr func()
+	if tr == nil && bagHasTONLeases(bs) {
+		if adnlTr, err := NewADNLProviderTransport(ctx, opts.GlobalConfig); err == nil {
+			tr = adnlTr
+			closeTr = adnlTr.Close
+		}
+	}
+	if closeTr != nil {
+		defer closeTr()
+	}
+	return c.checkBagHealthWithTransport(ctx, bs, opts, tr)
+}
+
+func (c *Client) checkBagHealthWithTransport(ctx context.Context, bs BagState, opts StatusOptions, sharedTr TONProviderTransport) BagHealth {
 	minReplicas := opts.MinReplicas
 	if minReplicas <= 0 {
 		minReplicas = 2
@@ -596,7 +612,7 @@ func (c *Client) CheckBagHealth(ctx context.Context, bs BagState, opts StatusOpt
 			defer wg.Done()
 			if lease.Mode == ModeTONProvider || (!isHTTPProvider(lease.ProviderURL) && lease.ProviderURL != "") {
 				if _, _, ok := ParseTONProviderKey(lease.ProviderURL); ok || lease.Mode == ModeTONProvider {
-					leases[idx] = c.checkTONLeaseHealth(ctx, bs, lease, nowUnix, renewBefore, opts.GlobalConfig)
+					leases[idx] = c.checkTONLeaseHealth(ctx, bs, lease, nowUnix, renewBefore, opts.GlobalConfig, sharedTr)
 					return
 				}
 			}
@@ -702,8 +718,20 @@ func (c *Client) CheckStatus(ctx context.Context, st *State, opts StatusOptions)
 		Bags:        make([]BagHealth, 0, len(bagIDs)),
 	}
 
+	sharedTr := c.TONTransport
+	var closeShared func()
+	if sharedTr == nil && stateHasTONLeases(st) {
+		if adnlTr, err := NewADNLProviderTransport(ctx, opts.GlobalConfig); err == nil {
+			sharedTr = adnlTr
+			closeShared = adnlTr.Close
+		}
+	}
+	if closeShared != nil {
+		defer closeShared()
+	}
+
 	for _, id := range bagIDs {
-		bh := c.CheckBagHealth(ctx, st.Bags[id], opts)
+		bh := c.checkBagHealthWithTransport(ctx, st.Bags[id], opts, sharedTr)
 		report.Bags = append(report.Bags, bh)
 		if bh.Healthy {
 			report.HealthyBags++
@@ -718,6 +746,32 @@ func (c *Client) CheckStatus(ctx context.Context, st *State, opts StatusOptions)
 		}
 	}
 	return report
+}
+
+func bagHasTONLeases(bs BagState) bool {
+	for _, l := range bs.Leases {
+		if l.Mode == ModeTONProvider {
+			return true
+		}
+		if !isHTTPProvider(l.ProviderURL) && l.ProviderURL != "" {
+			if _, _, ok := ParseTONProviderKey(l.ProviderURL); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stateHasTONLeases(st *State) bool {
+	if st == nil {
+		return false
+	}
+	for _, bs := range st.Bags {
+		if bagHasTONLeases(bs) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeURL(raw string) string {

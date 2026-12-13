@@ -12,13 +12,13 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm
@@ -47,6 +47,7 @@ jobs:
             "windows amd64"
             "windows arm64"
           )
+          VERSION="${GITHUB_REF_NAME#v}"
           for target in "${targets[@]}"; do
             read -r goos goarch <<< "$target"
             ext=""
@@ -54,10 +55,11 @@ jobs:
               ext=".exe"
             fi
             out="dist/ton-pages_${goos}_${goarch}${ext}"
-            echo "Building $out"
+            echo "Building $out (version $VERSION)"
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/ton-pages
+              go build -trimpath -ldflags="-s -w -X github.com/Aloeidae/ton-pages/internal/cli.Version=${VERSION}" -o "$out" ./cmd/ton-pages
           done
+          ./dist/ton-pages_linux_amd64 --version
           (cd dist && sha256sum ton-pages_* > checksums.txt)
           cat dist/checksums.txt
 

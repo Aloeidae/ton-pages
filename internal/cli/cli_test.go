@@ -94,10 +94,12 @@ func TestDeployHistoryRollbackVerifyAndStatusPipeline(t *testing.T) {
 	activeBody = v1Body
 	gwMu.Unlock()
 
+	testDNSAddr := "EQDZPFA1gbVbZAw4iaVZfv-FKShfnfBx5Yy9iADdbAKhyyBK"
 	code, out, errOut := execCLI(t,
 		"deploy",
 		"--dir", v1Dir,
 		"--domain", "myapp.ton",
+		"--dns-address", testDNSAddr,
 		"--state-dir", stateDir,
 		"--providers", providersArg,
 		"--replicas", "2",
@@ -132,6 +134,7 @@ func TestDeployHistoryRollbackVerifyAndStatusPipeline(t *testing.T) {
 		"deploy",
 		"--dir", v2Dir,
 		"--domain", "myapp.ton",
+		"--dns-address", testDNSAddr,
 		"--state-dir", stateDir,
 		"--providers", providersArg,
 		"--replicas", "2",
@@ -166,7 +169,7 @@ func TestDeployHistoryRollbackVerifyAndStatusPipeline(t *testing.T) {
 		t.Fatalf("unexpected history: %+v", hist)
 	}
 
-	code, out, errOut = execCLI(t, "rollback", "--domain", "myapp.ton", "--state-dir", stateDir, "--json")
+	code, out, errOut = execCLI(t, "rollback", "--domain", "myapp.ton", "--dns-address", testDNSAddr, "--state-dir", stateDir, "--json")
 	if code != 0 {
 		t.Fatalf("rollback exit=%d stderr=%s", code, errOut)
 	}
@@ -259,9 +262,11 @@ func TestPackVerifyPinAndDNSUpdateSubcommands(t *testing.T) {
 		t.Fatalf("pin exit=%d stderr=%s stdout=%s", code, errOut, out)
 	}
 
+	testDNSAddr := "EQDZPFA1gbVbZAw4iaVZfv-FKShfnfBx5Yy9iADdbAKhyyBK"
 	code, out, errOut = execCLI(t,
 		"dns-update",
 		"--domain", "demo.ton",
+		"--dns-address", testDNSAddr,
 		"--bag", bagDir,
 		"--site-adnl", strings.Repeat("ef", 32),
 		"--wallet-version", "v5r1",
@@ -283,6 +288,7 @@ func TestPackVerifyPinAndDNSUpdateSubcommands(t *testing.T) {
 		"deploy",
 		"--dir", siteDir,
 		"--domain", "demo.ton",
+		"--dns-address", testDNSAddr,
 		"--state-dir", filepath.Join(t.TempDir(), ".ton-pages"),
 		"--spa",
 		"--dry-run",
@@ -361,17 +367,20 @@ func TestDeployNativeProviderEmitsAtomicW5Bundle(t *testing.T) {
 	if dep.Pin == nil || dep.Pin.Mode != pinner.ModeTONProvider || dep.Pin.StorageContract == nil {
 		t.Fatalf("expected native ton-storage-provider pin result with storage contract: %+v", dep.Pin)
 	}
-	if dep.AtomicBundle == nil || dep.AtomicBundle.MessageCount != 3 || len(dep.AtomicBundle.Messages) != 3 {
-		t.Fatalf("expected 3-message atomic_bundle, got %+v", dep.AtomicBundle)
+	if dep.AtomicBundle == nil || dep.AtomicBundle.MessageCount != 4 || len(dep.AtomicBundle.Messages) != 4 {
+		t.Fatalf("expected 4-message atomic_bundle (contract, site dns, storage dns, registry), got %+v", dep.AtomicBundle)
 	}
 	if dep.AtomicBundle.Messages[0].Address != dep.Pin.StorageContract.ContractAddress || dep.AtomicBundle.Messages[0].StateInit == "" {
 		t.Fatalf("message 0 must be storage contract deploy with stateInit: %+v", dep.AtomicBundle.Messages[0])
 	}
-	if dep.AtomicBundle.Messages[1].Address != dnsAddr || dep.AtomicBundle.Messages[1].Payload != dep.DNS.StorageRecord.BOCBase64 {
-		t.Fatalf("message 1 must be DNS storage update: %+v", dep.AtomicBundle.Messages[1])
+	if dep.AtomicBundle.Messages[1].Address != dnsAddr || dep.AtomicBundle.Messages[1].Payload != dep.DNS.SiteStorageRecord.BOCBase64 {
+		t.Fatalf("message 1 must be DNS site storage update (0x7473): %+v", dep.AtomicBundle.Messages[1])
 	}
-	if dep.AtomicBundle.Messages[2].Address != regAddr || dep.AtomicBundle.Messages[2].Payload != dep.DNS.RegistryMessage.BOCBase64 {
-		t.Fatalf("message 2 must be PagesRegistry DeployRelease: %+v", dep.AtomicBundle.Messages[2])
+	if dep.AtomicBundle.Messages[2].Address != dnsAddr || dep.AtomicBundle.Messages[2].Payload != dep.DNS.StorageRecord.BOCBase64 {
+		t.Fatalf("message 2 must be DNS storage update: %+v", dep.AtomicBundle.Messages[2])
+	}
+	if dep.AtomicBundle.Messages[3].Address != regAddr || dep.AtomicBundle.Messages[3].Payload != dep.DNS.RegistryMessage.BOCBase64 {
+		t.Fatalf("message 3 must be PagesRegistry DeployRelease: %+v", dep.AtomicBundle.Messages[3])
 	}
 	for i, msg := range dep.AtomicBundle.Messages {
 		raw, err := base64.StdEncoding.DecodeString(msg.Payload)
@@ -672,4 +681,112 @@ func (c *seedCaptureChecker) CheckProvider(_ context.Context, _ string, totalSiz
 		c.onCheck(provider)
 	}
 	return seeder.ProviderSyncStatus{Provider: provider, Status: "active", Synced: true, DownloadedBytes: totalSize, TotalBytes: totalSize, ProgressPercent: 100}
+}
+
+func TestInitAuditDomainStatusAndRollbackDNSResolution(t *testing.T) {
+	// 1. Version output.
+	code, out, errOut := execCLI(t, "--version")
+	if code != 0 || !strings.Contains(out, Version) {
+		t.Fatalf("--version exit=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 2. Init + Audit across templates.
+	siteDir := filepath.Join(t.TempDir(), "starter")
+	code, out, errOut = execCLI(t, "init", siteDir, "--template", "landing", "--json")
+	if code != 0 {
+		t.Fatalf("init exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	code, out, errOut = execCLI(t, "audit", siteDir, "--strict", "--json")
+	if code != 0 {
+		t.Fatalf("audit --strict on starter failed exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+
+	// Inject external stylesheet and confirm audit fails.
+	badHTML := `<!doctype html><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter" />`
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte(badHTML), 0o644); err != nil {
+		t.Fatalf("write bad html: %v", err)
+	}
+	code, _, _ = execCLI(t, "audit", siteDir)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when site loads external clearnet stylesheet")
+	}
+
+	// 3. Domain status queries on-chain DNS + Storage Contract V1.
+	origResolve := resolveOnChainDNS
+	origInspect := inspectStorageContract
+	defer func() {
+		resolveOnChainDNS = origResolve
+		inspectStorageContract = origInspect
+	}()
+
+	bagID := strings.Repeat("ab", 32)
+	contractAddr := "EQBvW8Z5huBkMJYdnfAEM5JqTNkuWX3diqYENkWsIL0XggGG"
+	nftAddr := "EQDZPFA1gbVbZAw4iaVZfv-FKShfnfBx5Yy9iADdbAKhyyBK"
+	ownerAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+
+	resolveOnChainDNS = func(_ context.Context, domain string, _ dns.ResolveOptions) (*dns.ResolvedDomain, error) {
+		return &dns.ResolvedDomain{
+			Domain:       domain,
+			NFTAddress:   nftAddr,
+			OwnerAddress: ownerAddr,
+			SiteBagID:    bagID,
+			StorageBagID: bagID,
+		}, nil
+	}
+	inspectStorageContract = func(_ context.Context, addr string, _ dns.ResolveOptions) (*pinner.OnChainContractStatus, error) {
+		return &pinner.OnChainContractStatus{
+			ContractAddress:   addr,
+			Deployed:          true,
+			BagID:             bagID,
+			OwnerAddress:      ownerAddr,
+			BalanceNanoton:    500_000_000,
+			DailyBurnNanoton:  10_000_000,
+			EstimatedDaysLeft: 50,
+			Providers: []pinner.OnChainProviderStatus{
+				{
+					ProviderKeyHex:   strings.Repeat("11", 32),
+					RatePerMBNanoton: 5_000_000,
+					MaxSpanSec:       86400,
+					LastProofAt:      1700000000,
+				},
+			},
+		}, nil
+	}
+
+	code, out, errOut = execCLI(t, "status", "myapp.ton", "--contract", contractAddr, "--json")
+	if code != 0 {
+		t.Fatalf("status myapp.ton exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var ds domainStatusOutput
+	if err := json.Unmarshal([]byte(out), &ds); err != nil {
+		t.Fatalf("decode domain status: %v", err)
+	}
+	if ds.EffectiveBagID != bagID || ds.StorageContract == nil || !ds.StorageContract.Deployed || ds.StorageContract.EstimatedDaysLeft != 50 {
+		t.Fatalf("unexpected domain status output: %+v", ds)
+	}
+
+	code, out, errOut = execCLI(t, "status", "myapp.ton", "--contract", contractAddr)
+	if code != 0 || !strings.Contains(out, "Est. Days Left:   50.0 days") || !strings.Contains(out, nftAddr) {
+		t.Fatalf("unexpected text domain status: code=%d err=%s out=%s", code, errOut, out)
+	}
+
+	// 4. Rollback with --global-config resolves on-chain DNS NFT address automatically.
+	stateDir := filepath.Join(t.TempDir(), ".ton-pages")
+	hist := dns.NewHistoryStore()
+	hist.RecordDeploy(dns.Release{Domain: "myapp.ton", BagID: strings.Repeat("11", 32), CreatedAt: 1000})
+	hist.RecordDeploy(dns.Release{Domain: "myapp.ton", BagID: strings.Repeat("22", 32), CreatedAt: 2000})
+	if err := dns.SaveHistory(filepath.Join(stateDir, dns.HistoryFileName), hist); err != nil {
+		t.Fatalf("save history: %v", err)
+	}
+	code, out, errOut = execCLI(t, "rollback", "--domain", "myapp.ton", "--state-dir", stateDir, "--global-config", "mock.json", "--skip-pin-check", "--json")
+	if code != 0 {
+		t.Fatalf("rollback with --global-config exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var rb rollbackOutput
+	if err := json.Unmarshal([]byte(out), &rb); err != nil {
+		t.Fatalf("decode rollback: %v", err)
+	}
+	if rb.DNS == nil || rb.DNS.DNSAddress != nftAddr {
+		t.Fatalf("expected rollback to resolve DNS NFT %s, got %+v", nftAddr, rb.DNS)
+	}
 }

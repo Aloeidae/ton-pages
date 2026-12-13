@@ -252,9 +252,17 @@ func hasUnsafeRawPath(raw string) bool {
 }
 
 func safeJoin(root, rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("path contains null byte: %q", rel)
+	}
 	clean := filepath.Clean(filepath.FromSlash(rel))
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+	if filepath.VolumeName(clean) != "" || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path escapes root: %q", rel)
 	}
-	return filepath.Join(root, clean), nil
+	joined := filepath.Join(root, clean)
+	relCheck, err := filepath.Rel(root, joined)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root: %q", rel)
+	}
+	return joined, nil
 }

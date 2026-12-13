@@ -15,6 +15,7 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -536,37 +537,39 @@ func Verify(bagDir string) (*VerifyResult, error) {
 
 	// Verify every piece against the TON Storage Merkle root using real TON cell Merkle proofs.
 	piecesNum := rebuilt.Info.PiecesNum()
-	streamPieces, err := readStreamPieces(headerRaw, filesRoot, m.Files, int64(ti.PieceSize))
-	if err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("read bag pieces: %v", err))
+	var checkedPieces int64
+	streamErr := streamPieces(headerRaw, filesRoot, m.Files, int64(ti.PieceSize), func(i int, pieceData []byte) error {
+		checkedPieces++
+		gotHash := HashPiece(pieceData)
+		if i < len(m.ChunkHashes) && hex.EncodeToString(gotHash[:]) != m.ChunkHashes[i] {
+			res.Errors = append(res.Errors, fmt.Sprintf("chunk %d hash mismatch", i))
+		}
+		if uint32(i) < piecesNum {
+			pInfo, pErr := memDB.GetPiece(rebuilt.BagID, uint32(i))
+			if pErr != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("missing merkle proof for piece %d: %v", i, pErr))
+				return nil
+			}
+			proofCell, cErr := cell.FromBOC(pInfo.Proof)
+			if cErr != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("parse merkle proof for piece %d: %v", i, cErr))
+				return nil
+			}
+			if vErr := VerifyTONMerkleProof(ti.RootHash, proofCell, uint32(i), piecesNum, pieceData); vErr != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("piece %d proof failed: %v", i, vErr))
+			}
+		}
+		return nil
+	})
+	if streamErr != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("read bag pieces: %v", streamErr))
 	} else {
-		res.CheckedChunks = int64(len(streamPieces))
-		if int64(len(streamPieces)) != m.ChunkCount {
-			res.Errors = append(res.Errors, fmt.Sprintf("chunk count mismatch: got %d, want %d", len(streamPieces), m.ChunkCount))
+		res.CheckedChunks = checkedPieces
+		if checkedPieces != m.ChunkCount {
+			res.Errors = append(res.Errors, fmt.Sprintf("chunk count mismatch: got %d, want %d", checkedPieces, m.ChunkCount))
 		}
-		if len(streamPieces) != len(m.ChunkHashes) {
-			res.Errors = append(res.Errors, fmt.Sprintf("chunk hash list mismatch: got %d, want %d", len(streamPieces), len(m.ChunkHashes)))
-		}
-		for i, pieceData := range streamPieces {
-			gotHash := HashPiece(pieceData)
-			if i < len(m.ChunkHashes) && hex.EncodeToString(gotHash[:]) != m.ChunkHashes[i] {
-				res.Errors = append(res.Errors, fmt.Sprintf("chunk %d hash mismatch", i))
-			}
-			if uint32(i) < piecesNum {
-				pInfo, pErr := memDB.GetPiece(rebuilt.BagID, uint32(i))
-				if pErr != nil {
-					res.Errors = append(res.Errors, fmt.Sprintf("missing merkle proof for piece %d: %v", i, pErr))
-					continue
-				}
-				proofCell, cErr := cell.FromBOC(pInfo.Proof)
-				if cErr != nil {
-					res.Errors = append(res.Errors, fmt.Sprintf("parse merkle proof for piece %d: %v", i, cErr))
-					continue
-				}
-				if vErr := VerifyTONMerkleProof(ti.RootHash, proofCell, uint32(i), piecesNum, pieceData); vErr != nil {
-					res.Errors = append(res.Errors, fmt.Sprintf("piece %d proof failed: %v", i, vErr))
-				}
-			}
+		if int(checkedPieces) != len(m.ChunkHashes) {
+			res.Errors = append(res.Errors, fmt.Sprintf("chunk hash list mismatch: got %d, want %d", checkedPieces, len(m.ChunkHashes)))
 		}
 	}
 
@@ -699,27 +702,28 @@ func sha256File(path string) ([32]byte, error) {
 }
 
 func hashStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, pieceSize int64) ([][32]byte, error) {
-	pieces, err := readStreamPieces(headerBytes, filesRoot, files, pieceSize)
+	var out [][32]byte
+	err := streamPieces(headerBytes, filesRoot, files, pieceSize, func(_ int, piece []byte) error {
+		out = append(out, HashPiece(piece))
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	out := make([][32]byte, len(pieces))
-	for i, p := range pieces {
-		out[i] = HashPiece(p)
 	}
 	return out, nil
 }
 
-func readStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, pieceSize int64) ([][]byte, error) {
+// streamPieces reads header || files one piece at a time to keep memory O(pieceSize).
+func streamPieces(headerBytes []byte, filesRoot string, files []FileEntry, pieceSize int64, fn func(index int, piece []byte) error) error {
 	if pieceSize <= 0 {
-		return nil, errors.New("piece size must be positive")
+		return errors.New("piece size must be positive")
 	}
 
-	var pieces [][]byte
 	cur := make([]byte, 0, pieceSize)
+	buf := make([]byte, 32*1024)
+	pieceIdx := 0
 
 	feed := func(r io.Reader) error {
-		buf := make([]byte, 32*1024)
 		for {
 			n, err := r.Read(buf)
 			if n > 0 {
@@ -733,8 +737,11 @@ func readStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, p
 					cur = append(cur, data[:take]...)
 					data = data[take:]
 					if int64(len(cur)) == pieceSize {
-						pieces = append(pieces, cur)
-						cur = make([]byte, 0, pieceSize)
+						if cbErr := fn(pieceIdx, cur); cbErr != nil {
+							return cbErr
+						}
+						pieceIdx++
+						cur = cur[:0]
 					}
 				}
 			}
@@ -748,43 +755,62 @@ func readStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, p
 	}
 
 	if err := feed(bytes.NewReader(headerBytes)); err != nil {
-		return nil, err
+		return err
 	}
 	for _, entry := range files {
 		filePath, err := safeJoin(filesRoot, entry.Path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		f, err := os.Open(filePath)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		feedErr := feed(f)
 		closeErr := f.Close()
 		if feedErr != nil {
-			return nil, feedErr
+			return feedErr
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return closeErr
 		}
 	}
 	if len(cur) > 0 {
-		pieces = append(pieces, cur)
+		if cbErr := fn(pieceIdx, cur); cbErr != nil {
+			return cbErr
+		}
 	}
-	return pieces, nil
+	return nil
 }
 
 func safeJoin(root, rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("path contains null byte: %q", rel)
+	}
 	clean := filepath.Clean(filepath.FromSlash(rel))
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+	if filepath.VolumeName(clean) != "" || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path escapes root: %q", rel)
 	}
-	return filepath.Join(root, clean), nil
+	joined := filepath.Join(root, clean)
+	relCheck, err := filepath.Rel(root, joined)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root: %q", rel)
+	}
+	return joined, nil
+}
+
+func isPathWithin(path, base string) bool {
+	p := filepath.Clean(path)
+	b := filepath.Clean(base)
+	prefix := b + string(os.PathSeparator)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(p, b) || (len(p) >= len(prefix) && strings.EqualFold(p[:len(prefix)], prefix))
+	}
+	return p == b || strings.HasPrefix(p, prefix)
 }
 
 func collectFiles(srcAbs, outAbs string, includeDotfiles bool) ([]scannedFile, error) {
 	var files []scannedFile
-	outPrefix := outAbs + string(os.PathSeparator)
 
 	err := filepath.WalkDir(srcAbs, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -793,7 +819,7 @@ func collectFiles(srcAbs, outAbs string, includeDotfiles bool) ([]scannedFile, e
 		if path == srcAbs {
 			return nil
 		}
-		if path == outAbs || strings.HasPrefix(path, outPrefix) {
+		if isPathWithin(path, outAbs) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

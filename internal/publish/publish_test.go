@@ -23,10 +23,12 @@ import (
 )
 
 type fakeProviderTransport struct {
-	synced atomic.Bool
+	synced    atomic.Bool
+	rateCalls atomic.Int32
 }
 
 func (f *fakeProviderTransport) GetStorageRates(_ context.Context, _ []byte, _ uint64) (*transport.StorageRatesResponse, error) {
+	f.rateCalls.Add(1)
 	return &transport.StorageRatesResponse{
 		Available:        true,
 		RatePerMBDay:     tlb.FromNanoTON(big.NewInt(100_000)).Nano().Bytes(),
@@ -82,10 +84,14 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 		c.TONTransport = fakeTx
 		return c
 	}
+	ownerWallet := "UQDJU5mtg2lV7X5tapmwNlkXDPza081RDsOanpOKEQA7Y7NN"
+	wrongWallet := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+
 	pub.ResolveDNSFn = func(_ context.Context, domain string, _ dns.ResolveOptions) (*dns.ResolvedDomain, error) {
 		rec := &dns.ResolvedDomain{
-			Domain:     domain,
-			NFTAddress: "EQDZPFA1gbVbZAw4iaVZfv-FKShfnfBx5Yy9iADdbAKhyyBK",
+			Domain:       domain,
+			NFTAddress:   "EQDZPFA1gbVbZAw4iaVZfv-FKShfnfBx5Yy9iADdbAKhyyBK",
+			OwnerAddress: ownerWallet,
 		}
 		if dnsUpdated.Load() {
 			rec.SiteBagID = pub.Snapshot().BagID
@@ -99,21 +105,32 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 	if err := pub.Prepare(ctx); err != nil {
 		t.Fatalf("Prepare failed: %v", err)
 	}
+	rateCallsAfterPrepare := fakeTx.rateCalls.Load()
+	if rateCallsAfterPrepare != 2 {
+		t.Fatalf("expected 2 provider rate probes during Prepare, got %d", rateCallsAfterPrepare)
+	}
 	baseURL, err := pub.Start(ctx)
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer pub.Close(context.Background())
 
-	// 1. Wizard HTML loads cleanly.
+	// 1. Wizard HTML loads cleanly without innerHTML and with theme toggle.
 	resp, err := http.Get(baseURL + "/")
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
 	}
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "ton-pages publish") {
+	htmlStr := string(bodyBytes)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "ton-pages publish") {
 		t.Fatalf("unexpected wizard HTML status=%d", resp.StatusCode)
+	}
+	if strings.Contains(htmlStr, "innerHTML") {
+		t.Fatalf("wizard HTML must not use innerHTML")
+	}
+	if !strings.Contains(htmlStr, "theme-toggle") {
+		t.Fatalf("wizard HTML must include theme toggle")
 	}
 
 	// 2. Embedded bag preview serves packed index.html with X-Ton-Bag-Id header.
@@ -130,7 +147,7 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 		t.Fatalf("expected X-Ton-Bag-Id=%s got %q", pub.Snapshot().BagID, prevResp.Header.Get("X-Ton-Bag-Id"))
 	}
 
-	// 3. Initial state requires wallet connection before atomic bundle is built.
+	// 3. Initial state requires wallet connection and includes pre-flight audit.
 	snap := pub.Snapshot()
 	if !snap.NeedsWallet || snap.Stage != "connect_wallet" {
 		t.Fatalf("expected connect_wallet state, got stage=%s needs_wallet=%v", snap.Stage, snap.NeedsWallet)
@@ -138,11 +155,34 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 	if len(snap.Providers) != 2 {
 		t.Fatalf("expected 2 providers, got %d", len(snap.Providers))
 	}
+	if snap.Audit == nil || !snap.Audit.OK {
+		t.Fatalf("expected clean pre-flight audit report, got %+v", snap.Audit)
+	}
 
-	// 4. POST /api/prepare with owner wallet builds 3-message atomic TonConnect tx.
-	prepBody, _ := json.Marshal(map[string]string{
-		"owner_address": "UQDJU5mtg2lV7X5tapmwNlkXDPza081RDsOanpOKEQA7Y7NN",
-	})
+	// 4a. POST /api/prepare with mismatched wallet reports owner_match=false + warning without re-probing ADNL.
+	wrongBody, _ := json.Marshal(map[string]string{"owner_address": wrongWallet})
+	wrongResp, err := http.Post(baseURL+"/api/prepare", "application/json", bytes.NewReader(wrongBody))
+	if err != nil {
+		t.Fatalf("POST /api/prepare wrong wallet: %v", err)
+	}
+	var wrongSnap StateSnapshot
+	if err := json.NewDecoder(wrongResp.Body).Decode(&wrongSnap); err != nil {
+		t.Fatalf("decode wrong wallet prepare: %v", err)
+	}
+	wrongResp.Body.Close()
+	if wrongSnap.OwnerMatch == nil || *wrongSnap.OwnerMatch || wrongSnap.OwnerWarning == "" {
+		t.Fatalf("expected owner mismatch warning, got match=%v warn=%q", wrongSnap.OwnerMatch, wrongSnap.OwnerWarning)
+	}
+	if fakeTx.rateCalls.Load() != rateCallsAfterPrepare {
+		t.Fatalf("expected /api/prepare to reuse cached provider offers, rateCalls went %d -> %d", rateCallsAfterPrepare, fakeTx.rateCalls.Load())
+	}
+
+	// 4b. POST /api/prepare with matching owner wallet (in raw 0:... format) verifies owner_match=true and builds 3-message atomic tx.
+	rawOwner, err := dns.FormatRawAddress(ownerWallet)
+	if err != nil {
+		t.Fatalf("FormatRawAddress: %v", err)
+	}
+	prepBody, _ := json.Marshal(map[string]string{"owner_address": rawOwner})
 	prepResp, err := http.Post(baseURL+"/api/prepare", "application/json", bytes.NewReader(prepBody))
 	if err != nil {
 		t.Fatalf("POST /api/prepare: %v", err)
@@ -154,6 +194,12 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 	prepResp.Body.Close()
 	if prepResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on /api/prepare, got %d", prepResp.StatusCode)
+	}
+	if prepared.OwnerMatch == nil || !*prepared.OwnerMatch || prepared.OwnerWarning != "" {
+		t.Fatalf("expected owner_match=true with no warning for raw matching wallet, got match=%v warn=%q", prepared.OwnerMatch, prepared.OwnerWarning)
+	}
+	if prepared.OwnerAddressRaw != rawOwner {
+		t.Fatalf("expected owner_address_raw=%s, got %s", rawOwner, prepared.OwnerAddressRaw)
 	}
 	if prepared.Stage != "ready_to_approve" || prepared.AtomicTx == nil || len(prepared.AtomicTx.Messages) != 3 {
 		t.Fatalf("expected 3 atomic messages in ready_to_approve, got stage=%s tx=%+v", prepared.Stage, prepared.AtomicTx)
@@ -178,11 +224,48 @@ func TestPublishWizardLifecycleAndPreview(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		cur := pub.Snapshot()
-		if cur.Stage == "live" && cur.DNSLive && cur.SyncedReplicas == 2 {
+		if cur.Stage == "live" && cur.DNSLive && cur.SyncedReplicas == 2 && cur.ReleaseID != "" {
+			hist, hErr := dns.LoadHistory(filepath.Join(tmp, ".ton-pages", dns.HistoryFileName))
+			if hErr != nil || len(hist.Releases) != 1 || hist.Releases[0].BagID != cur.BagID {
+				t.Fatalf("expected release recorded in releases.json, got err=%v releases=%+v", hErr, hist)
+			}
 			return
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
 	final := pub.Snapshot()
-	t.Fatalf("expected stage=live, got stage=%s dns_live=%v synced=%d", final.Stage, final.DNSLive, final.SyncedReplicas)
+	t.Fatalf("expected stage=live with release recorded, got stage=%s dns_live=%v synced=%d release=%q", final.Stage, final.DNSLive, final.SyncedReplicas, final.ReleaseID)
+}
+
+func TestPublishPrepareFailsOnUnresolvedDNSNFT(t *testing.T) {
+	tmp := t.TempDir()
+	siteDir := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatalf("mkdir site: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<h1>hi</h1>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	key1 := strings.Repeat("11", 32)
+	pub := New(Options{
+		SourceDir:     siteDir,
+		Domain:        "unresolved.ton",
+		StateDir:      filepath.Join(tmp, ".ton-pages"),
+		Providers:     []string{"ton://" + key1},
+		Replicas:      1,
+		DisableSeeder: true,
+	})
+	pub.NewPinnerFn = func(timeout time.Duration) *pinner.Client {
+		c := pinner.NewClient(timeout)
+		c.TONTransport = &fakeProviderTransport{}
+		return c
+	}
+	pub.ResolveDNSFn = func(_ context.Context, _ string, _ dns.ResolveOptions) (*dns.ResolvedDomain, error) {
+		return nil, os.ErrNotExist
+	}
+
+	if err := pub.Prepare(context.Background()); err == nil || !strings.Contains(err.Error(), "--dns-address") {
+		t.Fatalf("expected actionable error requiring --dns-address, got %v", err)
+	}
 }

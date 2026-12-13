@@ -80,13 +80,13 @@ type TonConnectMessage struct {
 
 type TonConnectPayload struct {
 	UniversalLink string              `json:"universal_link"`
-	ValidUntil    int64               `json:"valid_until"`
+	ValidUntil    int64               `json:"validUntil"`
 	Messages      []TonConnectMessage `json:"messages"`
 }
 
 type AtomicBundle struct {
 	WalletVersion string              `json:"wallet_version"`
-	ValidUntil    int64               `json:"valid_until"`
+	ValidUntil    int64               `json:"validUntil"`
 	MessageCount  int                 `json:"message_count"`
 	Messages      []TonConnectMessage `json:"messages"`
 }
@@ -195,8 +195,21 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	if rawDNSAddr == "" && opts.OnChain != nil {
 		rawDNSAddr = strings.TrimSpace(opts.OnChain.NFTAddress)
 	}
-	dnsTarget := normalizeTargetAddress(rawDNSAddr, domain)
-	registryTarget := normalizeTargetAddress(opts.RegistryAddress, "pages-registry."+domain)
+	if rawDNSAddr == "" {
+		return nil, fmt.Errorf("DNS NFT contract address for %s is unresolved: pass --dns-address <EQ...> or --global-config to resolve on-chain", domain)
+	}
+	dnsTarget, err := FormatBounceableAddress(rawDNSAddr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid DNS NFT address %q: %w", rawDNSAddr, err)
+	}
+
+	var registryTarget string
+	if rawReg := strings.TrimSpace(opts.RegistryAddress); rawReg != "" {
+		registryTarget, err = FormatBounceableAddress(rawReg)
+		if err != nil {
+			return nil, fmt.Errorf("invalid registry address %q: %w", rawReg, err)
+		}
+	}
 
 	storageKey := CategoryKey("storage")
 	storageValCell := cell.BeginCell().
@@ -206,11 +219,8 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	storageBOC := buildChangeDNSRecordBOC(opts.QueryID, storageKey, storageValCell)
 	storageRec := makeRecordPayload("storage", storageKey, bagHex, storageBOC, dnsTarget, amount)
 
-	// TEP-81 "site" record pointing to a TON Storage BagID (0x7473), read by Tonutils-Proxy and Tonnet-Browser.
 	siteKey := CategoryKey("site")
-	siteStorageBOC := buildChangeDNSRecordBOC(opts.QueryID, siteKey, storageValCell)
-	siteStorageRec := makeRecordPayload("site", siteKey, bagHex, siteStorageBOC, dnsTarget, amount)
-
+	var siteStorageRec *RecordPayload
 	var siteRec *RecordPayload
 	if siteHex != "" {
 		siteValCell := cell.BeginCell().
@@ -221,6 +231,11 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 		siteBOC := buildChangeDNSRecordBOC(opts.QueryID, siteKey, siteValCell)
 		rec := makeRecordPayload("site", siteKey, siteHex, siteBOC, dnsTarget, amount)
 		siteRec = &rec
+	} else {
+		// TEP-81 "site" record pointing to a TON Storage BagID (0x7473), read by Tonutils-Proxy and Tonnet-Browser.
+		siteStorageBOC := buildChangeDNSRecordBOC(opts.QueryID, siteKey, storageValCell)
+		rec := makeRecordPayload("site", siteKey, bagHex, siteStorageBOC, dnsTarget, amount)
+		siteStorageRec = &rec
 	}
 
 	domHash := sha256.Sum256([]byte(domain))
@@ -239,6 +254,10 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	regBOC := regCell.ToBOC()
 	regB64 := base64.StdEncoding.EncodeToString(regBOC)
 	regB64URL := base64.RawURLEncoding.EncodeToString(regBOC)
+	regLink := ""
+	if registryTarget != "" {
+		regLink = formatTonTransferLink(registryTarget, amount, regB64URL)
+	}
 	regMsg := RegistryMessage{
 		ContractAddress: registryTarget,
 		Operation:       regOpName,
@@ -247,7 +266,14 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 		BagID:           bagHex,
 		BOCHex:          hex.EncodeToString(regBOC),
 		BOCBase64:       regB64,
-		TonTransferLink: formatTonTransferLink(registryTarget, amount, regB64URL),
+		TonTransferLink: regLink,
+	}
+
+	primaryLink := storageRec.TonTransferLink
+	universalBOCURL := storageRec.BOCBase64URL
+	if siteStorageRec != nil {
+		primaryLink = siteStorageRec.TonTransferLink
+		universalBOCURL = siteStorageRec.BOCBase64URL
 	}
 
 	plan := &UpdatePlan{
@@ -259,10 +285,10 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 		DNSAddress:        dnsTarget,
 		AmountNanoton:     amount,
 		StorageRecord:     storageRec,
-		SiteStorageRecord: &siteStorageRec,
+		SiteStorageRecord: siteStorageRec,
 		SiteRecord:        siteRec,
 		RegistryMessage:   regMsg,
-		PrimaryLink:       storageRec.TonTransferLink,
+		PrimaryLink:       primaryLink,
 		OnChain:           opts.OnChain,
 	}
 
@@ -271,21 +297,26 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 		if nowFn == nil {
 			nowFn = func() time.Time { return time.Now().UTC() }
 		}
-		msgs := []TonConnectMessage{
-			{
-				Address: dnsTarget,
-				Amount:  strconv.FormatUint(amount, 10),
-				Payload: storageRec.BOCBase64,
-			},
-		}
+		msgs := make([]TonConnectMessage, 0, 3)
 		if siteRec != nil {
 			msgs = append(msgs, TonConnectMessage{
 				Address: dnsTarget,
 				Amount:  strconv.FormatUint(amount, 10),
 				Payload: siteRec.BOCBase64,
 			})
+		} else if siteStorageRec != nil {
+			msgs = append(msgs, TonConnectMessage{
+				Address: dnsTarget,
+				Amount:  strconv.FormatUint(amount, 10),
+				Payload: siteStorageRec.BOCBase64,
+			})
 		}
-		if strings.TrimSpace(opts.RegistryAddress) != "" {
+		msgs = append(msgs, TonConnectMessage{
+			Address: dnsTarget,
+			Amount:  strconv.FormatUint(amount, 10),
+			Payload: storageRec.BOCBase64,
+		})
+		if registryTarget != "" {
 			msgs = append(msgs, TonConnectMessage{
 				Address: registryTarget,
 				Amount:  strconv.FormatUint(amount, 10),
@@ -293,7 +324,7 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 			})
 		}
 		plan.TonConnect = &TonConnectPayload{
-			UniversalLink: formatTonkeeperLink(dnsTarget, amount, storageRec.BOCBase64URL),
+			UniversalLink: formatTonkeeperLink(dnsTarget, amount, universalBOCURL),
 			ValidUntil:    nowFn().Add(10 * time.Minute).Unix(),
 			Messages:      msgs,
 		}
@@ -320,6 +351,9 @@ func BuildAtomicBundle(storageContractMsg *TonConnectMessage, plan *UpdatePlan, 
 	if strings.TrimSpace(plan.StorageRecord.BOCBase64) == "" {
 		return nil, errors.New("dns storage record payload is empty")
 	}
+	if _, err := ValidateTONAddress(plan.DNSAddress); err != nil {
+		return nil, fmt.Errorf("dns plan has invalid DNS NFT address %q: %w", plan.DNSAddress, err)
+	}
 
 	nowFn := now
 	if nowFn == nil {
@@ -332,19 +366,25 @@ func BuildAtomicBundle(storageContractMsg *TonConnectMessage, plan *UpdatePlan, 
 
 	msgs := make([]TonConnectMessage, 0, 4)
 	msgs = append(msgs, *storageContractMsg)
-	msgs = append(msgs, TonConnectMessage{
-		Address: plan.DNSAddress,
-		Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
-		Payload: plan.StorageRecord.BOCBase64,
-	})
 	if plan.SiteRecord != nil && strings.TrimSpace(plan.SiteRecord.BOCBase64) != "" {
 		msgs = append(msgs, TonConnectMessage{
 			Address: plan.DNSAddress,
 			Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
 			Payload: plan.SiteRecord.BOCBase64,
 		})
+	} else if plan.SiteStorageRecord != nil && strings.TrimSpace(plan.SiteStorageRecord.BOCBase64) != "" {
+		msgs = append(msgs, TonConnectMessage{
+			Address: plan.DNSAddress,
+			Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
+			Payload: plan.SiteStorageRecord.BOCBase64,
+		})
 	}
-	if includeRegistry && strings.TrimSpace(plan.RegistryMessage.BOCBase64) != "" {
+	msgs = append(msgs, TonConnectMessage{
+		Address: plan.DNSAddress,
+		Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
+		Payload: plan.StorageRecord.BOCBase64,
+	})
+	if includeRegistry && strings.TrimSpace(plan.RegistryMessage.BOCBase64) != "" && strings.TrimSpace(plan.RegistryMessage.ContractAddress) != "" {
 		msgs = append(msgs, TonConnectMessage{
 			Address: plan.RegistryMessage.ContractAddress,
 			Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
@@ -396,17 +436,6 @@ func buildChangeDNSRecordBOC(queryID uint64, key [32]byte, valueCell *cell.Cell)
 		MustStoreRef(valueCell).
 		EndCell()
 	return msgCell.ToBOC()
-}
-
-func normalizeTargetAddress(raw, fallback string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallback
-	}
-	if addr, err := ValidateTONAddress(trimmed); err == nil {
-		return addr.Bounce(true).String()
-	}
-	return trimmed
 }
 
 func makeRecordPayload(category string, key [32]byte, valHex string, boc []byte, target string, amount uint64) RecordPayload {

@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -40,10 +41,10 @@ func (r *ResolvedDomain) EffectiveBagID() string {
 	if r == nil {
 		return ""
 	}
-	if r.StorageBagID != "" {
-		return r.StorageBagID
+	if r.SiteBagID != "" {
+		return r.SiteBagID
 	}
-	return r.SiteBagID
+	return r.StorageBagID
 }
 
 func LoadGlobalConfig(ctx context.Context, pathOrURL string) (*liteclient.GlobalConfig, error) {
@@ -252,4 +253,24 @@ func FormatBounceableAddress(raw string) (string, error) {
 		return "", err
 	}
 	return addr.Bounce(true).String(), nil
+}
+
+func FormatRawAddress(raw string) (string, error) {
+	addr, err := ValidateTONAddress(raw)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%x", addr.Workchain(), addr.Data()), nil
+}
+
+func AddressesEqual(a, b string) bool {
+	addrA, errA := ValidateTONAddress(a)
+	if errA != nil {
+		return false
+	}
+	addrB, errB := ValidateTONAddress(b)
+	if errB != nil {
+		return false
+	}
+	return addrA.Workchain() == addrB.Workchain() && bytes.Equal(addrA.Data(), addrB.Data())
 }
