@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tonaddress "github.com/xssnick/tonutils-go/address"
 	tondns "github.com/xssnick/tonutils-go/ton/dns"
@@ -303,5 +304,87 @@ func TestHistoryStoreDeployAndRollback(t *testing.T) {
 	list := loaded.List("app.ton", 10)
 	if len(list) != 3 || list[0].Status != "active" || list[1].Status != "rolled_back" || list[2].Status != "superseded" {
 		t.Fatalf("unexpected history statuses: %+v", list)
+	}
+}
+
+func TestBuildAtomicBundleMessageOrderAndValidBOCs(t *testing.T) {
+	bagID := strings.Repeat("aa", 32)
+	dnsAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+	regAddr := "EQA0i8-CdGnF_DhUHHf92R1ONH6sIA9vLZ_WLcCIhfBBXwtG"
+	storageContractAddr := "EQBvW8Z5huBkMJYdnfAEM5JqTNkuWX3diqYENkWsIL0XggGG"
+
+	plan, err := BuildUpdatePlan(UpdateOptions{
+		Domain:          "bundle.ton",
+		BagID:           bagID,
+		DNSAddress:      dnsAddr,
+		RegistryAddress: regAddr,
+		WalletVersion:   "v5r1",
+		AmountNanoton:   50_000_000,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpdatePlan: %v", err)
+	}
+
+	bodyBOC := cell.BeginCell().MustStoreUInt(0x3dc680ae, 32).EndCell().ToBOC()
+	stateInitBOC := cell.BeginCell().MustStoreUInt(0x11223344, 32).EndCell().ToBOC()
+	storageMsg := &TonConnectMessage{
+		Address:   storageContractAddr,
+		Amount:    "150000000",
+		Payload:   base64.StdEncoding.EncodeToString(bodyBOC),
+		StateInit: base64.StdEncoding.EncodeToString(stateInitBOC),
+	}
+
+	fixedNow := func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+
+	bundle, err := BuildAtomicBundle(storageMsg, plan, true, fixedNow)
+	if err != nil {
+		t.Fatalf("BuildAtomicBundle: %v", err)
+	}
+	if bundle.MessageCount != 3 || len(bundle.Messages) != 3 {
+		t.Fatalf("expected 3 messages (storage contract, dns, registry), got %d", len(bundle.Messages))
+	}
+	if bundle.ValidUntil != 1_700_000_600 {
+		t.Fatalf("unexpected valid_until: %d", bundle.ValidUntil)
+	}
+
+	// Message 0 must be Storage Contract V1 deploy with stateInit + valid body BoC.
+	if bundle.Messages[0].Address != storageContractAddr || bundle.Messages[0].StateInit == "" {
+		t.Fatalf("message 0 must target storage contract with stateInit: %+v", bundle.Messages[0])
+	}
+	siRaw, err := base64.StdEncoding.DecodeString(bundle.Messages[0].StateInit)
+	if err != nil || !VerifyBOCCRC32C(siRaw) {
+		t.Fatalf("message 0 stateInit is not a valid BoC: err=%v", err)
+	}
+
+	// Message 1 must be .ton DNS storage record update (no stateInit).
+	if bundle.Messages[1].Address != dnsAddr || bundle.Messages[1].StateInit != "" {
+		t.Fatalf("message 1 must target DNS address without stateInit: %+v", bundle.Messages[1])
+	}
+	if bundle.Messages[1].Payload != plan.StorageRecord.BOCBase64 {
+		t.Fatalf("message 1 payload mismatch")
+	}
+
+	// Message 2 must be PagesRegistry DeployRelease message.
+	if bundle.Messages[2].Address != regAddr || bundle.Messages[2].Payload != plan.RegistryMessage.BOCBase64 {
+		t.Fatalf("message 2 must target PagesRegistry: %+v", bundle.Messages[2])
+	}
+
+	for i, msg := range bundle.Messages {
+		raw, err := base64.StdEncoding.DecodeString(msg.Payload)
+		if err != nil {
+			t.Fatalf("message %d base64 decode: %v", i, err)
+		}
+		if !VerifyBOCCRC32C(raw) {
+			t.Fatalf("message %d payload is not a valid BoC", i)
+		}
+	}
+
+	// Without registry address, bundle should have exactly 2 messages.
+	bundleNoReg, err := BuildAtomicBundle(storageMsg, plan, false, fixedNow)
+	if err != nil {
+		t.Fatalf("BuildAtomicBundle without registry: %v", err)
+	}
+	if bundleNoReg.MessageCount != 2 || len(bundleNoReg.Messages) != 2 {
+		t.Fatalf("expected 2 messages without registry, got %d", len(bundleNoReg.Messages))
 	}
 }

@@ -1,0 +1,14 @@
+{
+  "name": "ton-pages-contracts",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/pages_registry.test.mjs"
+  },
+  "devDependencies": {
+    "@ton/core": "^0.63.1",
+    "@ton/sandbox": "^0.45.0",
+    "@ton/tolk-js": "^1.5.0"
+  }
+}

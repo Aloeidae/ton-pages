@@ -85,6 +85,13 @@ type TonConnectPayload struct {
 	Messages      []TonConnectMessage `json:"messages"`
 }
 
+type AtomicBundle struct {
+	WalletVersion string              `json:"wallet_version"`
+	ValidUntil    int64               `json:"valid_until"`
+	MessageCount  int                 `json:"message_count"`
+	Messages      []TonConnectMessage `json:"messages"`
+}
+
 type UpdatePlan struct {
 	Domain            string             `json:"domain"`
 	DomainHash        string             `json:"domain_hash"`
@@ -290,6 +297,64 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	}
 
 	return plan, nil
+}
+
+// BuildAtomicBundle combines Storage Contract V1 deployment and .ton DNS update messages
+// into a single TonConnect multi-message payload for Wallet W5 / Tonkeeper single-click signing.
+func BuildAtomicBundle(storageContractMsg *TonConnectMessage, plan *UpdatePlan, includeRegistry bool, now func() time.Time) (*AtomicBundle, error) {
+	if storageContractMsg == nil {
+		return nil, errors.New("storage contract message is required")
+	}
+	if strings.TrimSpace(storageContractMsg.Address) == "" || strings.TrimSpace(storageContractMsg.Payload) == "" {
+		return nil, errors.New("storage contract message must include address and payload")
+	}
+	if strings.TrimSpace(storageContractMsg.StateInit) == "" {
+		return nil, errors.New("storage contract message must include stateInit")
+	}
+	if plan == nil {
+		return nil, errors.New("dns update plan is required")
+	}
+	if strings.TrimSpace(plan.StorageRecord.BOCBase64) == "" {
+		return nil, errors.New("dns storage record payload is empty")
+	}
+
+	nowFn := now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	walletVer := strings.TrimSpace(plan.WalletVersion)
+	if walletVer == "" {
+		walletVer = DefaultWalletVersion
+	}
+
+	msgs := make([]TonConnectMessage, 0, 4)
+	msgs = append(msgs, *storageContractMsg)
+	msgs = append(msgs, TonConnectMessage{
+		Address: plan.DNSAddress,
+		Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
+		Payload: plan.StorageRecord.BOCBase64,
+	})
+	if plan.SiteRecord != nil && strings.TrimSpace(plan.SiteRecord.BOCBase64) != "" {
+		msgs = append(msgs, TonConnectMessage{
+			Address: plan.DNSAddress,
+			Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
+			Payload: plan.SiteRecord.BOCBase64,
+		})
+	}
+	if includeRegistry && strings.TrimSpace(plan.RegistryMessage.BOCBase64) != "" {
+		msgs = append(msgs, TonConnectMessage{
+			Address: plan.RegistryMessage.ContractAddress,
+			Amount:  strconv.FormatUint(plan.AmountNanoton, 10),
+			Payload: plan.RegistryMessage.BOCBase64,
+		})
+	}
+
+	return &AtomicBundle{
+		WalletVersion: walletVer,
+		ValidUntil:    nowFn().Add(10 * time.Minute).Unix(),
+		MessageCount:  len(msgs),
+		Messages:      msgs,
+	}, nil
 }
 
 func SendWebhook(ctx context.Context, webhookURL string, plan *UpdatePlan) error {

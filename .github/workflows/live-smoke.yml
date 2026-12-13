@@ -1,0 +1,43 @@
+name: Live Mainnet Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  mainnet-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build ton-pages
+        run: go build -o ./ton-pages ./cmd/ton-pages
+
+      - name: Verify deterministic BagID parity and Merkle proofs
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          mkdir -p "$work/site/assets"
+          printf '<!doctype html><h1>TON Pages Smoke</h1>\n' > "$work/site/index.html"
+          printf 'console.log("smoke");\n' > "$work/site/assets/app.js"
+
+          bag1="$(./ton-pages pack --dir "$work/site" --out "$work/bag1" --spa --json | jq -r '.bag_id')"
+          bag2="$(./ton-pages pack --dir "$work/site" --out "$work/bag2" --spa --json | jq -r '.bag_id')"
+          echo "BagID run 1: $bag1"
+          echo "BagID run 2: $bag2"
+          test -n "$bag1"
+          test "$bag1" = "$bag2"
+
+          ./ton-pages pack --verify --out "$work/bag1"
+
+      - name: Verify mainnet TON DNS resolution for foundation.ton
+        run: |
+          set -euo pipefail
+          ./ton-pages verify \
+            --domain foundation.ton \
+            --global-config https://ton.org/global.config.json \
+            --timeout 25s

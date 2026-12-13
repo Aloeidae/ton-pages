@@ -16,7 +16,14 @@ import (
 	"github.com/Aloeidae/ton-pages/internal/bag"
 	"github.com/Aloeidae/ton-pages/internal/dns"
 	"github.com/Aloeidae/ton-pages/internal/pinner"
+	"github.com/Aloeidae/ton-pages/internal/preview"
+	"github.com/Aloeidae/ton-pages/internal/seeder"
 	"github.com/Aloeidae/ton-pages/internal/verify"
+)
+
+var (
+	newSeedRunner   = seeder.NewRunner
+	newPinnerClient = pinner.NewClient
 )
 
 const Version = "0.2.0"
@@ -34,6 +41,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "pack":
 		err = runPack(rest, stdout, stderr)
+	case "preview":
+		err = runPreview(ctx, rest, stdout, stderr)
+	case "seed":
+		err = runSeed(ctx, rest, stdout, stderr)
 	case "pin":
 		err = runPin(ctx, rest, stdout, stderr)
 	case "dns-update":
@@ -82,6 +93,8 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  pack        Pack a static site into a real TON Storage bag or verify one")
+	fmt.Fprintln(w, "  preview     Serve a packed TON Storage bag locally with redirects and SPA routing")
+	fmt.Fprintln(w, "  seed        Seed a packed TON Storage bag over ADNL/DHT until synced or duration ends")
 	fmt.Fprintln(w, "  pin         Pin a bag via TON Storage providers (ADNL/RLDP) or HTTP gateways")
 	fmt.Fprintln(w, "  dns-update  Build TEP-81 TON DNS and optional PagesRegistry update payloads")
 	fmt.Fprintln(w, "  deploy      Run pack, pin, release recording, DNS update, and live verification")
@@ -163,6 +176,84 @@ func runPack(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Output:      %s\n", *out)
 	return nil
+}
+
+func runPreview(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	bagDir := fs.String("bag", filepath.Join(".ton-pages", "bag"), "path to packed bag directory")
+	listen := fs.String("listen", preview.DefaultListenAddr, "HTTP listen address")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*bagDir) == "" {
+		return errors.New("--bag is required")
+	}
+
+	return preview.ListenAndServe(ctx, *bagDir, *listen, func(addr string, m *bag.Manifest) {
+		fmt.Fprintf(stdout, "Preview:  http://%s\n", addr)
+		fmt.Fprintf(stdout, "Bag ID:   %s\n", m.BagID)
+		fmt.Fprintf(stdout, "Files:    %d (SPA: %v, redirects: %d)\n", len(m.Files), m.Routing.SPA, len(m.Routing.Redirects))
+	})
+}
+
+func runSeed(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	bagDir := fs.String("bag", filepath.Join(".ton-pages", "bag"), "path to packed bag directory")
+	listen := fs.String("listen", seeder.DefaultListenAddr, "UDP listen address for ADNL/DHT seeding")
+	globalConfig := fs.String("global-config", "", "TON global.config.json URL or file path (defaults to mainnet)")
+	duration := fs.Duration("duration", seeder.DefaultDuration, "maximum seeding duration")
+	untilSynced := fs.Bool("until-synced", false, "poll providers until min-replicas report 100% synced, then exit")
+	providersRaw := fs.String("providers", "", "comma-separated provider keys or HTTP gateway URLs to poll when --until-synced is set")
+	statePath := fs.String("state", filepath.Join(".ton-pages", "state.json"), "optional state.json path for contract address lookup")
+	minReplicas := fs.Int("min-replicas", seeder.DefaultMinReplicas, "minimum synced providers required for --until-synced")
+	pollInterval := fs.Duration("poll-interval", seeder.DefaultPollInterval, "provider status poll interval when --until-synced is set")
+	timeout := fs.Duration("timeout", seeder.DefaultTimeout, "timeout per provider status poll")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*bagDir) == "" {
+		return errors.New("--bag is required")
+	}
+
+	runner := newSeedRunner()
+	res, err := runner.Run(ctx, seeder.Options{
+		BagDir:       *bagDir,
+		ListenAddr:   *listen,
+		GlobalConfig: *globalConfig,
+		Duration:     *duration,
+		UntilSynced:  *untilSynced,
+		Providers:    splitCSV(*providersRaw),
+		StatePath:    *statePath,
+		MinReplicas:  *minReplicas,
+		PollInterval: *pollInterval,
+		Timeout:      *timeout,
+	})
+
+	if *jsonOut && res != nil {
+		_ = writeJSON(stdout, res)
+		if err != nil {
+			return errSilentExit
+		}
+		return nil
+	}
+	if res != nil {
+		fmt.Fprintf(stdout, "Bag ID:      %s\n", res.BagID)
+		fmt.Fprintf(stdout, "ADNL ID:     %s\n", res.ADNLID)
+		fmt.Fprintf(stdout, "Listen:      %s\n", res.ListenAddr)
+		fmt.Fprintf(stdout, "Pieces:      %d (%d bytes)\n", res.PieceCount, res.TotalSize)
+		fmt.Fprintf(stdout, "Stop Reason: %s (%dms, uploaded %d bytes, peers %d)\n", res.StopReason, res.ElapsedMs, res.UploadedBytes, res.PeersSeen)
+		if res.UntilSynced {
+			fmt.Fprintf(stdout, "Synced:      %d/%d providers (polls: %d)\n", res.SyncedReplicas, res.MinReplicas, res.PollCount)
+		}
+	}
+	return err
 }
 
 func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -362,6 +453,7 @@ type deployOutput struct {
 	PinnedProviders     []string          `json:"pinned_providers"`
 	DNSLink             string            `json:"dns_link"`
 	StorageContractLink string            `json:"storage_contract_link,omitempty"`
+	AtomicBundle        *dns.AtomicBundle `json:"atomic_bundle,omitempty"`
 	DryRun              bool              `json:"dry_run"`
 	Manifest            *bag.Manifest     `json:"manifest"`
 	Pin                 *pinner.PinResult `json:"pin,omitempty"`
@@ -436,7 +528,7 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	pinnedURLs := []string{}
 	storageContractLink := ""
 	if len(providers) > 0 {
-		client := pinner.NewClient(*timeout)
+		client := newPinnerClient(*timeout)
 		pinRes, err = client.Pin(ctx, pinner.PinOptions{
 			BagID:           manifest.BagID,
 			BagDir:          bagOut,
@@ -490,6 +582,19 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 
+	var atomicBundle *dns.AtomicBundle
+	if pinRes != nil && pinRes.StorageContract != nil {
+		atomicBundle, err = dns.BuildAtomicBundle(
+			&pinRes.StorageContract.TonConnectMessage,
+			dnsPlan,
+			strings.TrimSpace(*registryAddr) != "",
+			nil,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
 	commit := strings.TrimSpace(*commitSHA)
 	if commit == "" {
 		commit = detectCommitSHA()
@@ -502,6 +607,7 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		PinnedProviders:     pinnedURLs,
 		DNSLink:             dnsPlan.PrimaryLink,
 		StorageContractLink: storageContractLink,
+		AtomicBundle:        atomicBundle,
 		DryRun:              *dryRun,
 		Manifest:            manifest,
 		Pin:                 pinRes,
@@ -575,6 +681,9 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		fmt.Fprintf(stdout, "Fund Link:   %s\n", out.StorageContractLink)
 	}
 	fmt.Fprintf(stdout, "DNS Link:    %s\n", out.DNSLink)
+	if out.AtomicBundle != nil {
+		fmt.Fprintf(stdout, "Atomic W5:   %d messages (%s, valid until %s)\n", out.AtomicBundle.MessageCount, out.AtomicBundle.WalletVersion, formatUnix(out.AtomicBundle.ValidUntil))
+	}
 	if out.Verify != nil {
 		fmt.Fprintf(stdout, "Verify:      mode=%s ok=%v status=%d latency=%dms\n", out.Verify.Mode, out.Verify.OK, out.Verify.HTTPStatus, out.Verify.TotalLatencyMs)
 	}

@@ -45,7 +45,7 @@ inputs:
     required: false
     default: "false"
   go-version:
-    description: "Go version used to build ton-pages"
+    description: "Go version used when falling back to building ton-pages from source"
     required: false
     default: "1.26"
 
@@ -65,29 +65,107 @@ outputs:
   storage-contract-link:
     description: "ton://transfer deep link for deploying and funding the TON Storage V1 contract (native provider mode)"
     value: ${{ steps.deploy.outputs.storage-contract-link }}
+  atomic-bundle:
+    description: "Combined Wallet W5 / TonConnect multi-message JSON payload (native provider mode)"
+    value: ${{ steps.deploy.outputs.atomic-bundle }}
 
 runs:
   using: "composite"
   steps:
+    - name: Try downloading prebuilt ton-pages binary
+      id: download
+      shell: bash
+      env:
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        echo "downloaded=false" >> "$GITHUB_OUTPUT"
+
+        if [[ ! "$ACTION_REF" =~ ^v[0-9] ]]; then
+          echo "Action ref '$ACTION_REF' is not a release tag; will build from source."
+          exit 0
+        fi
+
+        case "$(uname -s)" in
+          Linux*)  goos="linux" ;;
+          Darwin*) goos="darwin" ;;
+          MINGW*|MSYS*|CYGWIN*) goos="windows" ;;
+          *)
+            echo "Unsupported OS for prebuilt binary; will build from source."
+            exit 0
+            ;;
+        esac
+
+        case "$(uname -m)" in
+          x86_64|amd64) goarch="amd64" ;;
+          arm64|aarch64) goarch="arm64" ;;
+          *)
+            echo "Unsupported architecture for prebuilt binary; will build from source."
+            exit 0
+            ;;
+        esac
+
+        ext=""
+        if [ "$goos" = "windows" ]; then
+          ext=".exe"
+        fi
+        asset="ton-pages_${goos}_${goarch}${ext}"
+        base_url="https://github.com/Aloeidae/ton-pages/releases/download/${ACTION_REF}"
+        bin_path="${RUNNER_TEMP_DIR}/ton-pages${ext}"
+
+        if curl -fsSL "${base_url}/${asset}" -o "$bin_path"; then
+          if curl -fsSL "${base_url}/checksums.txt" -o "${RUNNER_TEMP_DIR}/checksums.txt"; then
+            expected="$(awk -v f="$asset" '$2 == f { print $1 }' "${RUNNER_TEMP_DIR}/checksums.txt")"
+            if [ -n "$expected" ]; then
+              if command -v sha256sum >/dev/null 2>&1; then
+                actual="$(sha256sum "$bin_path" | awk '{ print $1 }')"
+              else
+                actual="$(shasum -a 256 "$bin_path" | awk '{ print $1 }')"
+              fi
+              if [ "$expected" != "$actual" ]; then
+                echo "Checksum mismatch for ${asset}; falling back to source build."
+                rm -f "$bin_path"
+                exit 0
+              fi
+            fi
+          fi
+          chmod +x "$bin_path"
+          echo "bin-path=${bin_path}" >> "$GITHUB_OUTPUT"
+          echo "downloaded=true" >> "$GITHUB_OUTPUT"
+          echo "Downloaded prebuilt ${asset} for ${ACTION_REF}."
+        else
+          echo "Prebuilt binary ${asset} not found for ${ACTION_REF}; falling back to source build."
+        fi
+
     - name: Set up Go
+      if: steps.download.outputs.downloaded != 'true'
       uses: actions/setup-go@v5
       with:
         go-version: ${{ inputs.go-version }}
 
-    - name: Build ton-pages CLI
+    - name: Build ton-pages CLI from source
+      id: build
+      if: steps.download.outputs.downloaded != 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        (cd "$ACTION_PATH" && go build -o "$RUNNER_TEMP_DIR/ton-pages" ./cmd/ton-pages)
+        ext=""
+        case "$(uname -s)" in
+          MINGW*|MSYS*|CYGWIN*) ext=".exe" ;;
+        esac
+        bin_path="${RUNNER_TEMP_DIR}/ton-pages${ext}"
+        (cd "$ACTION_PATH" && go build -o "$bin_path" ./cmd/ton-pages)
+        echo "bin-path=${bin_path}" >> "$GITHUB_OUTPUT"
 
     - name: Deploy static site to TON
       id: deploy
       shell: bash
       env:
-        BIN_PATH: ${{ runner.temp }}/ton-pages
+        BIN_PATH: ${{ steps.download.outputs.downloaded == 'true' && steps.download.outputs.bin-path || steps.build.outputs.bin-path }}
         INPUT_DIR: ${{ inputs.dir }}
         INPUT_DOMAIN: ${{ inputs.domain }}
         INPUT_PROVIDERS: ${{ inputs.providers }}
@@ -135,6 +213,7 @@ runs:
         pinned="$(jq -r '(.pinned_providers // []) | join(",")' "$out_file")"
         dns_link="$(jq -r '.dns_link // ""' "$out_file")"
         storage_link="$(jq -r '.storage_contract_link // ""' "$out_file")"
+        atomic_bundle="$(jq -c '.atomic_bundle // empty' "$out_file")"
 
         {
           echo "bag-id=${bag_id}"
@@ -142,6 +221,7 @@ runs:
           echo "pinned-providers=${pinned}"
           echo "dns-link=${dns_link}"
           echo "storage-contract-link=${storage_link}"
+          echo "atomic-bundle=${atomic_bundle}"
         } >> "$GITHUB_OUTPUT"
 
         {

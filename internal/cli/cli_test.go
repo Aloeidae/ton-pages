@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,10 +15,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	tonaddress "github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-storage-provider/pkg/transport"
 
 	"github.com/Aloeidae/ton-pages/internal/bag"
 	"github.com/Aloeidae/ton-pages/internal/dns"
 	"github.com/Aloeidae/ton-pages/internal/pinner"
+	"github.com/Aloeidae/ton-pages/internal/seeder"
 	"github.com/Aloeidae/ton-pages/internal/verify"
 )
 
@@ -290,5 +297,164 @@ func TestPackVerifyPinAndDNSUpdateSubcommands(t *testing.T) {
 	}
 	if !dryDep.DryRun || dryDep.BagID != m.BagID || dryDep.ReleaseID != "" {
 		t.Fatalf("unexpected dry-run deploy output: %+v", dryDep)
+	}
+}
+
+type mockTONTransport struct{}
+
+func (mockTONTransport) GetStorageRates(_ context.Context, _ []byte, _ uint64) (*transport.StorageRatesResponse, error) {
+	return &transport.StorageRatesResponse{
+		Available:        true,
+		RatePerMBDay:     big.NewInt(1_000_000).Bytes(),
+		MinBounty:        big.NewInt(5_000_000).Bytes(),
+		SpaceAvailableMB: 1024,
+		MinSpan:          3600,
+		MaxSpan:          86400,
+	}, nil
+}
+
+func (mockTONTransport) RequestStorageInfo(_ context.Context, _ []byte, _ *tonaddress.Address, _ uint64) (*transport.StorageResponse, error) {
+	return &transport.StorageResponse{Status: "active"}, nil
+}
+
+func (mockTONTransport) Close() {}
+
+func TestDeployNativeProviderEmitsAtomicW5Bundle(t *testing.T) {
+	origPinner := newPinnerClient
+	newPinnerClient = func(timeout time.Duration) *pinner.Client {
+		c := pinner.NewClient(timeout)
+		c.TONTransport = mockTONTransport{}
+		return c
+	}
+	defer func() { newPinnerClient = origPinner }()
+
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<h1>Atomic Deploy</h1>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	providerKey := strings.Repeat("aa", 32)
+	ownerAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+	dnsAddr := "EQA0i8-CdGnF_DhUHHf92R1ONH6sIA9vLZ_WLcCIhfBBXwtG"
+	regAddr := "EQBvW8Z5huBkMJYdnfAEM5JqTNkuWX3diqYENkWsIL0XggGG"
+
+	code, out, errOut := execCLI(t,
+		"deploy",
+		"--dir", siteDir,
+		"--domain", "atomic.ton",
+		"--state-dir", filepath.Join(t.TempDir(), ".ton-pages"),
+		"--providers", "provider:"+providerKey,
+		"--owner-address", ownerAddr,
+		"--dns-address", dnsAddr,
+		"--registry-address", regAddr,
+		"--replicas", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("native deploy exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+
+	var dep deployOutput
+	if err := json.Unmarshal([]byte(out), &dep); err != nil {
+		t.Fatalf("decode deploy output: %v", err)
+	}
+	if dep.Pin == nil || dep.Pin.Mode != pinner.ModeTONProvider || dep.Pin.StorageContract == nil {
+		t.Fatalf("expected native ton-storage-provider pin result with storage contract: %+v", dep.Pin)
+	}
+	if dep.AtomicBundle == nil || dep.AtomicBundle.MessageCount != 3 || len(dep.AtomicBundle.Messages) != 3 {
+		t.Fatalf("expected 3-message atomic_bundle, got %+v", dep.AtomicBundle)
+	}
+	if dep.AtomicBundle.Messages[0].Address != dep.Pin.StorageContract.ContractAddress || dep.AtomicBundle.Messages[0].StateInit == "" {
+		t.Fatalf("message 0 must be storage contract deploy with stateInit: %+v", dep.AtomicBundle.Messages[0])
+	}
+	if dep.AtomicBundle.Messages[1].Address != dnsAddr || dep.AtomicBundle.Messages[1].Payload != dep.DNS.StorageRecord.BOCBase64 {
+		t.Fatalf("message 1 must be DNS storage update: %+v", dep.AtomicBundle.Messages[1])
+	}
+	if dep.AtomicBundle.Messages[2].Address != regAddr || dep.AtomicBundle.Messages[2].Payload != dep.DNS.RegistryMessage.BOCBase64 {
+		t.Fatalf("message 2 must be PagesRegistry DeployRelease: %+v", dep.AtomicBundle.Messages[2])
+	}
+	for i, msg := range dep.AtomicBundle.Messages {
+		raw, err := base64.StdEncoding.DecodeString(msg.Payload)
+		if err != nil || !dns.VerifyBOCCRC32C(raw) {
+			t.Fatalf("atomic_bundle message %d has invalid BoC payload", i)
+		}
+	}
+}
+
+type cliMockSwarm struct{}
+
+func (cliMockSwarm) ADNLID() string       { return strings.Repeat("55", 32) }
+func (cliMockSwarm) ListenAddr() string   { return "127.0.0.1:0" }
+func (cliMockSwarm) Stats() (uint64, int) { return 1024, 1 }
+func (cliMockSwarm) Close()               {}
+
+type cliMockSyncChecker struct{ synced bool }
+
+func (c cliMockSyncChecker) CheckProvider(_ context.Context, _ string, totalSize int64, provider string) seeder.ProviderSyncStatus {
+	if c.synced {
+		return seeder.ProviderSyncStatus{Provider: provider, Status: "active", Synced: true, DownloadedBytes: totalSize, TotalBytes: totalSize, ProgressPercent: 100}
+	}
+	return seeder.ProviderSyncStatus{Provider: provider, Status: "downloading", Synced: false, DownloadedBytes: 0, TotalBytes: totalSize, ProgressPercent: 0}
+}
+
+func TestSeedAndPreviewSubcommands(t *testing.T) {
+	siteDir := t.TempDir()
+	bagDir := filepath.Join(t.TempDir(), "bag")
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<h1>CLI Seed & Preview</h1>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	if _, err := bag.Pack(bag.PackOptions{SourceDir: siteDir, OutDir: bagDir, SPA: true}); err != nil {
+		t.Fatalf("pack bag: %v", err)
+	}
+
+	origSeed := newSeedRunner
+	defer func() { newSeedRunner = origSeed }()
+
+	newSeedRunner = func() *seeder.Runner {
+		return &seeder.Runner{
+			StartSwarm: func(_ context.Context, dir, _ string, _ string) (seeder.SwarmHandle, *seeder.LoadedBag, error) {
+				loaded, err := seeder.LoadPackedBag(dir, nil)
+				return cliMockSwarm{}, loaded, err
+			},
+			SyncChecker: cliMockSyncChecker{synced: true},
+		}
+	}
+
+	code, out, errOut := execCLI(t, "seed", "--bag", bagDir, "--until-synced", "--providers", "p1", "--min-replicas", "1", "--duration", "2s", "--poll-interval", "10ms", "--json")
+	if code != 0 {
+		t.Fatalf("seed synced exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var seedRes seeder.Result
+	if err := json.Unmarshal([]byte(out), &seedRes); err != nil {
+		t.Fatalf("decode seed result: %v", err)
+	}
+	if !seedRes.Synced || seedRes.StopReason != "synced" {
+		t.Fatalf("unexpected seed result: %+v", seedRes)
+	}
+
+	newSeedRunner = func() *seeder.Runner {
+		return &seeder.Runner{
+			StartSwarm: func(_ context.Context, dir, _ string, _ string) (seeder.SwarmHandle, *seeder.LoadedBag, error) {
+				loaded, err := seeder.LoadPackedBag(dir, nil)
+				return cliMockSwarm{}, loaded, err
+			},
+			SyncChecker: cliMockSyncChecker{synced: false},
+		}
+	}
+	code, out, _ = execCLI(t, "seed", "--bag", bagDir, "--until-synced", "--providers", "p1", "--duration", "40ms", "--poll-interval", "15ms", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit on seed timeout, stdout=%s", out)
+	}
+
+	// Verify preview subcommand starts and shuts down cleanly on context cancel.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	previewCode := Run(ctx, []string{"preview", "--bag", bagDir, "--listen", "127.0.0.1:0"}, &stdout, &stderr)
+	if previewCode != 0 {
+		t.Fatalf("preview exit=%d stderr=%s stdout=%s", previewCode, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Preview:") || !strings.Contains(stdout.String(), "Bag ID:") {
+		t.Fatalf("unexpected preview output: %s", stdout.String())
 	}
 }

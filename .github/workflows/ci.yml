@@ -16,3 +16,18 @@ jobs:
       - run: go vet ./...
       - run: go test -race -v ./...
       - run: go build ./...
+
+  contracts-test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: npm ci
+      - run: npm test
