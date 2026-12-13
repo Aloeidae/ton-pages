@@ -17,9 +17,16 @@ Built on `github.com/xssnick/tonutils-go`, `github.com/xssnick/tonutils-storage`
 
 ## Quick Start
 
+The fastest way to publish a static site to a `.ton` domain is the one-command wizard (packs your build, discovers mainnet TON Storage providers, starts an ephemeral ADNL/DHT seeder, and opens a local browser page for 1-tap TonConnect approval and live sync tracking):
+
 ```bash
 go build -o ton-pages ./cmd/ton-pages
+./ton-pages publish ./site myapp.ton
+```
 
+Or run each step individually for CI/CD and scripted pipelines:
+
+```bash
 # 1. Pack a static build into a real deterministic TON Storage bag
 ./ton-pages pack --dir ./dist --out .ton-pages/bag --spa
 
@@ -167,6 +174,7 @@ jobs:
 
 | Command | Key Flags | Behavior |
 | :--- | :--- | :--- |
+| `publish` | `<dir> <domain.ton>`, `--owner`, `--dns-address`, `--providers` (`auto`), `--replicas` (`3`), `--lease-days` (`30`), `--spa` (`true`), `--listen` (`127.0.0.1:8090`), `--no-open`, `--global-config` | One-command interactive publish wizard: packs the site, auto-discovers and probes mainnet TON Storage providers, starts an ephemeral ADNL/DHT seeder, serves an embedded site preview (`/preview/`), and opens a local browser UI for 1-tap TonConnect Wallet W5 approval (or manual `ton://transfer/...` links) with live provider sync and DNS polling. |
 | `pack` | `--dir`, `--out` (`.ton-pages/bag`), `--chunk-size` (`131072`), `--spa`, `--include-dotfiles`, `--description`, `--verify`, `--json` | Packs files in sorted POSIX order into a standard TON Storage bag (`files/`, `torrent.info.boc`, `torrent.header.tl`, `manifest.json`) with real TON cell Merkle tree and deterministic `BagID`. `--verify` checks every piece against the Merkle root with TON Merkle proofs. |
 | `preview` | `--bag` (`.ton-pages/bag`), `--listen` (`127.0.0.1:8080`) | Serves files directly from a packed bag directory, honoring `routing.redirects` (`301`/`302`/`200` rewrites), `routing.spa` (`index.html` fallback), `manifest.json` MIME types, path traversal rejection, and `X-Ton-Bag-Id` headers. |
 | `seed` | `--bag` (`.ton-pages/bag`), `--listen` (`:0`), `--global-config`, `--duration` (`10m`), `--until-synced`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--state` (`.ton-pages/state.json`), `--min-replicas` (`1`), `--poll-interval` (`5s`), `--timeout` (`10s`), `--json` | Loads a packed bag into `tonutils-storage` and seeds it over ADNL/DHT. With `--until-synced`, polls `--providers` (or auto-discovered providers) until at least `--min-replicas` reach 100% synced, then exits cleanly (exits non-zero on timeout). |
@@ -217,6 +225,7 @@ npm test
 │   ├── dns/                            # TEP-81 BoCs, atomic W5 TonConnect bundles, liteserver DNS, history
 │   ├── pinner/                         # Native ADNL/RLDP2 storage providers + Storage V1 contracts, HTTP adapter
 │   ├── preview/                        # Local packed-bag HTTP preview server (_redirects, SPA, X-Ton-Bag-Id)
+│   ├── publish/                        # One-command interactive publish wizard (TonConnect, live sync, embedded UI)
 │   ├── seeder/                         # Ephemeral ADNL/DHT bag seeder with --until-synced provider polling
 │   └── verify/                         # Native liteserver DNS + ADNL/RLDP2 DHT prober, HTTP gateway verifier
 └── .github/workflows/

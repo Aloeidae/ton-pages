@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ton-pages publish</title>
+  <style>
+    :root {
+      --bg: #F7F6F2;
+      --surface: #FFFFFF;
+      --ink: #16181D;
+      --muted: #555B66;
+      --border: #E4E2DA;
+      --grid-line: #141414;
+      --m-red: #D63230;
+      --m-yellow: #F3C63B;
+      --m-blue: #1D56B3;
+      --bento-blue: #EBF2FC;
+      --bento-yellow: #FDF5D7;
+      --bento-ink: #181B22;
+      --ok: #1F9D68;
+      --radius: 18px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre { font-family: var(--font-mono); }
+    .m-header {
+      background: var(--surface);
+      border-bottom: 3px solid var(--grid-line);
+    }
+    .m-strip {
+      display: grid;
+      grid-template-columns: 1.4fr 0.7fr 1.8fr 0.55fr 1fr;
+      height: 12px;
+      background: var(--grid-line);
+      gap: 3px;
+      border-bottom: 3px solid var(--grid-line);
+    }
+    .m-strip--footer {
+      border-bottom: 0;
+      border-top: 3px solid var(--grid-line);
+      grid-template-columns: 1fr 1.6fr 0.6fr 1.2fr 0.8fr;
+    }
+    .m-red { background: var(--m-red); }
+    .m-yellow { background: var(--m-yellow); }
+    .m-blue { background: var(--m-blue); }
+    .m-white { background: #FAF9F5; }
+    .header-inner {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+    .dot--wait { background: #D98A16; }
+    .container {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 40px 24px 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: 32px;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card--blue { background: var(--bento-blue); border-color: #D2E1F8; }
+    .card--yellow { background: var(--bento-yellow); border-color: #F0DF9F; }
+    .card--ink { background: var(--bento-ink); border-color: #2A2F3A; color: #F4F5F7; }
+    .card--live { background: #E9F7F0; border-color: #B4E2CA; }
+    .span-6 { grid-column: span 6; }
+    .span-12 { grid-column: span 12; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .card--ink .eyebrow,
+    .card--ink .muted { color: #A6AEBC; }
+    .card h2 {
+      margin: 0;
+      font-size: 19px;
+      letter-spacing: -0.02em;
+    }
+    .muted { color: var(--muted); font-size: 14px; }
+    .kv {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      gap: 8px 12px;
+      font-size: 14px;
+    }
+    .kv dt { color: var(--muted); }
+    .kv dd {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      word-break: break-all;
+    }
+    .cost-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid rgba(20, 20, 20, 0.08);
+    }
+    .cost-val {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 18px;
+      border-radius: 10px;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn--primary {
+      background: #229ED9;
+      border-color: #229ED9;
+      color: #FFFFFF;
+    }
+    .btn--primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn--ghost {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #FFFFFF;
+    }
+    .provider-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .provider-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid rgba(20, 20, 20, 0.08);
+    }
+    .provider-key {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .provider-status {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .provider-status.ok { color: var(--ok); }
+    .bar {
+      grid-column: 1 / -1;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(20, 20, 20, 0.09);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--ok);
+      transition: width 0.25s ease;
+    }
+    details {
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      padding-top: 12px;
+    }
+    summary {
+      cursor: pointer;
+      font-size: 13px;
+      color: #CBD5E1;
+      font-weight: 600;
+    }
+    .manual-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .msg-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #E2E8F0;
+    }
+    .m-footer {
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+    .footer-inner {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 18px 24px;
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+    }
+    @media (max-width: 760px) {
+      .span-6 { grid-column: span 12; }
+    }
+  </style>
+</head>
+<body>
+  <header class="m-header">
+    <div class="m-strip" aria-hidden="true">
+      <div class="m-red"></div><div class="m-white"></div><div class="m-blue"></div><div class="m-yellow"></div><div class="m-white"></div>
+    </div>
+    <div class="header-inner">
+      <div class="brand">
+        <span>ton-pages publish</span>
+      </div>
+      <div class="btn-row">
+        <span class="pill" id="seeder-pill"><span class="dot"></span><span id="seeder-label">Starting seeder...</span></span>
+        <a class="btn" href="/preview/" target="_blank" rel="noreferrer">Preview Site</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1 id="hero-title">Publish to .ton</h1>
+      <p id="hero-sub">Approve once in Tonkeeper or MyTonWallet. This page seeds your bag automatically until all storage hosts finish syncing.</p>
+    </section>
+
+    <div class="card card--live span-12" id="live-banner" hidden>
+      <div class="eyebrow">Live on TON</div>
+      <h2 id="live-title">Your site is live!</h2>
+      <p class="muted" id="live-desc">All storage providers have synced your bag and on-chain DNS points to the new Bag ID. You can close this window now.</p>
+    </div>
+
+    <div class="bento">
+      <section class="card card--blue span-6">
+        <div>
+          <div class="eyebrow">1 · Site &amp; Cost</div>
+          <h2 id="domain-heading">Loading...</h2>
+        </div>
+        <dl class="kv">
+          <dt>Bag ID</dt><dd id="bag-id">-</dd>
+          <dt>Files</dt><dd id="bag-size">-</dd>
+          <dt>DNS NFT</dt><dd id="dns-addr">-</dd>
+          <dt>Storage Contract</dt><dd id="contract-addr">Connect wallet to compute</dd>
+        </dl>
+        <div class="cost-row">
+          <div>
+            <div style="font-weight:600;">Estimated total (30 days)</div>
+            <div class="muted" id="cost-detail">Includes refundable gas reserve</div>
+          </div>
+          <div class="cost-val" id="total-cost">- TON</div>
+        </div>
+      </section>
+
+      <section class="card card--ink span-6">
+        <div>
+          <div class="eyebrow">2 · Approve Once</div>
+          <h2>Sign &amp; Publish</h2>
+          <p class="muted">Combines your 3-host Storage Contract and .ton DNS update into a single wallet confirmation.</p>
+        </div>
+
+        <div class="btn-row">
+          <div id="tonconnect-btn"></div>
+          <button class="btn btn--primary" id="publish-btn" type="button" disabled>Approve &amp; Publish</button>
+        </div>
+
+        <div class="msg-box" id="wallet-msg">Connect a wallet or use the direct wallet links below.</div>
+
+        <details>
+          <summary>Manual ton://transfer links (no TonConnect needed)</summary>
+          <div class="manual-list" id="manual-links"></div>
+        </details>
+      </section>
+
+      <section class="card card--yellow span-12">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:12px;">
+          <div>
+            <div class="eyebrow">3 · Live Sync &amp; DNS</div>
+            <h2>Storage Providers &amp; Domain</h2>
+          </div>
+          <span class="pill" id="dns-pill"><span class="dot dot--wait" id="dns-dot"></span><span id="dns-status">Waiting for DNS update</span></span>
+        </div>
+        <div class="provider-list" id="provider-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="m-footer">
+    <div class="footer-inner">
+      <span>ton-pages local publish wizard</span>
+      <span>Keep this terminal running until providers reach 100%</span>
+    </div>
+    <div class="m-strip m-strip--footer" aria-hidden="true">
+      <div class="m-white"></div><div class="m-yellow"></div><div class="m-red"></div><div class="m-blue"></div><div class="m-white"></div>
+    </div>
+  </footer>
+
+  <script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
+  <script>
+    (function () {
+      var latestState = null;
+      var tcUI = null;
+      var walletConnected = false;
+
+      function fmtTON(nano) {
+        return (Number(nano || 0) / 1e9).toFixed(4) + ' TON';
+      }
+
+      function shortHex(h) {
+        if (!h || h.length < 18) return h || '-';
+        return h.slice(0, 10) + '...' + h.slice(-8);
+      }
+
+      function renderState(s) {
+        latestState = s;
+        document.getElementById('hero-title').textContent = 'Publish to ' + s.domain;
+        document.getElementById('domain-heading').textContent = s.domain;
+        document.getElementById('bag-id').textContent = s.bag_id;
+        document.getElementById('bag-size').textContent = s.file_count + ' files (' + (s.total_size / 1024).toFixed(1) + ' KB, ' + s.piece_count + ' piece)';
+        document.getElementById('dns-addr').textContent = s.dns_address || 'Unresolved';
+        document.getElementById('contract-addr').textContent = s.contract_address || 'Connect wallet to compute';
+        document.getElementById('total-cost').textContent = fmtTON(s.total_cost_nanoton);
+        document.getElementById('cost-detail').textContent = 'Storage ' + fmtTON(s.storage_cost_nanoton) + ' + DNS ' + fmtTON(s.dns_cost_nanoton) + ' (unused gas returns)';
+
+        var seederLabel = document.getElementById('seeder-label');
+        if (s.seeder_active) {
+          seederLabel.textContent = 'ADNL Seeder Running';
+        } else if (s.seeder_error) {
+          seederLabel.textContent = 'Seeder paused';
+        } else {
+          seederLabel.textContent = 'Seeder idle';
+        }
+
+        var dnsDot = document.getElementById('dns-dot');
+        var dnsStatus = document.getElementById('dns-status');
+        if (s.dns_live) {
+          dnsDot.className = 'dot';
+          dnsStatus.textContent = s.domain + ' points to new Bag ID';
+        } else {
+          dnsDot.className = 'dot dot--wait';
+          dnsStatus.textContent = 'Waiting for ' + s.domain + ' DNS update';
+        }
+
+        var liveBanner = document.getElementById('live-banner');
+        if (s.stage === 'live') {
+          liveBanner.hidden = false;
+          document.getElementById('live-title').textContent = 'http://' + s.domain + ' is live!';
+        }
+
+        var pList = document.getElementById('provider-list');
+        pList.innerHTML = (s.providers || []).map(function (pr) {
+          var pct = pr.synced ? 100 : Math.max(0, Math.min(100, pr.progress_percent || 0));
+          var loc = pr.location ? ' (' + pr.location + ')' : '';
+          return '<div class="provider-row">' +
+            '<div><div class="provider-key">' + shortHex(pr.pubkey) + loc + '</div>' +
+            '<div class="muted">' + pr.rate_per_mb_day_nanoton + ' nanoton/MB/day</div></div>' +
+            '<div class="provider-status ' + (pr.synced ? 'ok' : '') + '">' + (pr.synced ? 'Synced 100%' : pr.status) + '</div>' +
+            '<div class="bar"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+            '</div>';
+        }).join('');
+
+        var mEl = document.getElementById('manual-links');
+        var links = [];
+        if (s.manual_links && s.manual_links.storage_contract) {
+          links.push('<a class="btn btn--ghost" href="' + s.manual_links.storage_contract + '">1. Fund Storage Contract (' + fmtTON(s.storage_cost_nanoton) + ')</a>');
+        }
+        if (s.manual_links && s.manual_links.site_dns) {
+          links.push('<a class="btn btn--ghost" href="' + s.manual_links.site_dns + '">2. Update ' + s.domain + ' Site DNS (0.05 TON)</a>');
+        }
+        if (s.manual_links && s.manual_links.storage_dns) {
+          links.push('<a class="btn btn--ghost" href="' + s.manual_links.storage_dns + '">3. Update ' + s.domain + ' Storage DNS (0.05 TON)</a>');
+        }
+        mEl.innerHTML = links.length ? links.join('') : '<div class="muted">Connect a wallet to build the Storage Contract link.</div>';
+
+        var pubBtn = document.getElementById('publish-btn');
+        pubBtn.disabled = !(walletConnected && s.atomic_tx && s.atomic_tx.messages && s.atomic_tx.messages.length > 0);
+        if (s.atomic_tx && !walletConnected) {
+          document.getElementById('wallet-msg').textContent = 'Connect Tonkeeper or MyTonWallet for 1-tap approval, or open the manual links below.';
+        }
+      }
+
+      async function fetchState() {
+        try {
+          var res = await fetch('/api/state', { cache: 'no-store' });
+          if (res.ok) {
+            renderState(await res.json());
+          }
+        } catch (_) {}
+      }
+
+      async function prepareOwner(addr) {
+        document.getElementById('wallet-msg').textContent = 'Preparing Storage Contract V1 for ' + shortHex(addr) + '...';
+        var res = await fetch('/api/prepare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ owner_address: addr })
+        });
+        var data = await res.json();
+        if (!res.ok) {
+          document.getElementById('wallet-msg').textContent = 'Prepare error: ' + (data.error || res.status);
+          return;
+        }
+        renderState(data);
+        document.getElementById('wallet-msg').textContent = 'Ready. Click Approve & Publish to sign Storage Contract + DNS in one tap.';
+      }
+
+      function initTonConnect(manifestUrl) {
+        if (!window.TON_CONNECT_UI || tcUI) return;
+        tcUI = new window.TON_CONNECT_UI.TonConnectUI({
+          manifestUrl: manifestUrl,
+          buttonRootId: 'tonconnect-btn'
+        });
+        tcUI.onStatusChange(function (wallet) {
+          walletConnected = !!(wallet && wallet.account && wallet.account.address);
+          if (walletConnected) {
+            var addr = wallet.account.address;
+            if (!latestState || latestState.owner_address !== addr) {
+              prepareOwner(addr);
+            } else {
+              renderState(latestState);
+              document.getElementById('wallet-msg').textContent = 'Wallet connected. Click Approve & Publish.';
+            }
+          } else if (latestState) {
+            renderState(latestState);
+          }
+        });
+      }
+
+      document.getElementById('publish-btn').addEventListener('click', async function () {
+        if (!tcUI || !latestState || !latestState.atomic_tx) return;
+        var msgBox = document.getElementById('wallet-msg');
+        msgBox.textContent = 'Confirm the transaction in your wallet...';
+        try {
+          await tcUI.sendTransaction({
+            validUntil: Math.floor(Date.now() / 1000) + 600,
+            messages: latestState.atomic_tx.messages
+          });
+          msgBox.textContent = 'Transaction submitted! Seeding bag to storage providers...';
+          await fetch('/api/submitted', { method: 'POST' });
+          await fetchState();
+        } catch (err) {
+          msgBox.textContent = 'Wallet cancelled: ' + (err && err.message ? err.message : 'rejected');
+        }
+      });
+
+      fetchState().then(function () {
+        if (latestState && latestState.manifest_url) {
+          initTonConnect(latestState.manifest_url);
+        }
+      });
+      setInterval(fetchState, 3000);
+    })();
+  </script>
+</body>
+</html>

@@ -17,6 +17,7 @@ import (
 	"github.com/Aloeidae/ton-pages/internal/dns"
 	"github.com/Aloeidae/ton-pages/internal/pinner"
 	"github.com/Aloeidae/ton-pages/internal/preview"
+	"github.com/Aloeidae/ton-pages/internal/publish"
 	"github.com/Aloeidae/ton-pages/internal/seeder"
 	"github.com/Aloeidae/ton-pages/internal/verify"
 )
@@ -41,6 +42,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var err error
 	switch cmd {
+	case "publish":
+		err = runPublish(ctx, rest, stdout, stderr)
 	case "pack":
 		err = runPack(rest, stdout, stderr)
 	case "preview":
@@ -96,6 +99,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  ton-pages <command> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
+	fmt.Fprintln(w, "  publish     One-command wizard: pack, auto-seed, 1-tap TonConnect approve, and live sync")
 	fmt.Fprintln(w, "  pack        Pack a static site into a real TON Storage bag or verify one")
 	fmt.Fprintln(w, "  preview     Serve a packed TON Storage bag locally with redirects and SPA routing")
 	fmt.Fprintln(w, "  seed        Seed a packed TON Storage bag over ADNL/DHT until synced or duration ends")
@@ -108,6 +112,99 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  verify      Verify live .ton DNS records, ADNL/RLDP reachability, or HTTP gateways")
 	fmt.Fprintln(w, "  status      Check active storage provider pins, proofs, and expiring leases")
 	fmt.Fprintln(w, "  version     Print CLI version")
+}
+
+func runPublish(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	// Support both `ton-pages publish ./site myapp.ton [flags]` and flag-only invocation.
+	var positional []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			flagArgs = append(flagArgs, args[i:]...)
+			break
+		}
+		positional = append(positional, args[i])
+	}
+
+	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dir := fs.String("dir", "", "source static site directory")
+	domain := fs.String("domain", "", "target .ton domain")
+	owner := fs.String("owner", "", "owner TON wallet address (optional if connecting via TonConnect)")
+	ownerAlias := fs.String("owner-address", "", "alias for --owner")
+	dnsAddr := fs.String("dns-address", "", "optional explicit .ton DNS NFT address")
+	providers := fs.String("providers", "auto", "comma-separated providers or 'auto'")
+	replicas := fs.Int("replicas", pinner.DefaultReplicas, "storage replicas")
+	leaseDays := fs.Int("lease-days", pinner.DefaultLeaseDays, "storage lease duration in days")
+	spa := fs.Bool("spa", true, "enable SPA fallback routing to index.html")
+	stateDir := fs.String("state-dir", ".ton-pages", "state and bag output directory")
+	globalConfig := fs.String("global-config", "", "TON global config path or URL")
+	registry := fs.String("registry", pinner.DefaultProviderRegistryURL, "provider discovery registry URL")
+	listen := fs.String("listen", "127.0.0.1:8090", "local publish wizard listen address")
+	noOpen := fs.Bool("no-open", false, "do not auto-open the browser")
+	timeout := fs.Duration("timeout", publish.DefaultTimeout, "probe timeout")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+
+	restPos := append(positional, fs.Args()...)
+	if *dir == "" && len(restPos) >= 1 {
+		*dir = restPos[0]
+	}
+	if *domain == "" && len(restPos) >= 2 {
+		*domain = restPos[1]
+	}
+	if strings.TrimSpace(*dir) == "" || strings.TrimSpace(*domain) == "" {
+		return errors.New("usage: ton-pages publish <dir> <domain.ton> [--owner EQ...]")
+	}
+	ownerVal := strings.TrimSpace(*owner)
+	if ownerVal == "" {
+		ownerVal = strings.TrimSpace(*ownerAlias)
+	}
+
+	pub := publish.New(publish.Options{
+		SourceDir:    *dir,
+		Domain:       *domain,
+		StateDir:     *stateDir,
+		OwnerAddress: ownerVal,
+		DNSAddress:   *dnsAddr,
+		Providers:    splitCSV(*providers),
+		Replicas:     *replicas,
+		LeaseDays:    *leaseDays,
+		SPA:          *spa,
+		GlobalConfig: *globalConfig,
+		RegistryURL:  *registry,
+		ListenAddr:   *listen,
+		Timeout:      *timeout,
+	})
+
+	fmt.Fprintf(stdout, "Packing %s and probing mainnet TON Storage providers...\n", *dir)
+	if err := pub.Prepare(ctx); err != nil {
+		return err
+	}
+	url, err := pub.Start(ctx)
+	if err != nil {
+		_ = pub.Close(context.Background())
+		return err
+	}
+	defer pub.Close(context.Background())
+
+	snap := pub.Snapshot()
+	fmt.Fprintf(stdout, "\nPublish Wizard: %s\n", url)
+	fmt.Fprintf(stdout, "Local Preview:  %s/preview/\n", url)
+	fmt.Fprintf(stdout, "Domain:         %s\n", snap.Domain)
+	fmt.Fprintf(stdout, "Bag ID:         %s\n", snap.BagID)
+	fmt.Fprintf(stdout, "Providers:      %d selected (ADNL seeder running: %v)\n", len(snap.Providers), snap.SeederActive)
+	fmt.Fprintf(stdout, "Est. Cost:      %.4f TON (includes refundable gas reserve)\n", float64(snap.TotalCostNanoton)/1e9)
+	fmt.Fprintf(stdout, "\nOpen %s to approve in one tap. Press Ctrl+C once all providers reach 100%%.\n", url)
+
+	if !*noOpen {
+		_ = publish.OpenBrowser(url)
+	}
+
+	<-ctx.Done()
+	return nil
 }
 
 func runPack(args []string, stdout, stderr io.Writer) error {
