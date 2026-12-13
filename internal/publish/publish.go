@@ -704,14 +704,14 @@ func (p *Publisher) pollOnce(ctx context.Context) {
 						syncedCount++
 					} else if lh.Reachable {
 						providers[i].Status = lh.Status
-						if providers[i].Status == "" {
-							providers[i].Status = "syncing"
+						if providers[i].Status == "" || strings.EqualFold(providers[i].Status, "error") {
+							providers[i].Status = "waiting"
 						}
 						providers[i].Synced = false
 						providers[i].Error = lh.Error
 					} else {
 						providers[i].Status = "waiting"
-						providers[i].Error = lh.Error
+						providers[i].Error = ""
 					}
 				}
 			}
