@@ -15,8 +15,8 @@
       --m-red: #D63230;
       --m-yellow: #F3C63B;
       --m-blue: #1D56B3;
-      --bento-blue: #EBF2FC;
-      --bento-yellow: #FDF5D7;
+      --bento-blue: #1D56B3;
+      --bento-yellow: #F4C430;
       --bento-ink: #181B22;
       --ok: #1F9D68;
       --radius: 18px;
@@ -125,9 +125,13 @@
       flex-direction: column;
       gap: 16px;
     }
-    .card--blue { background: var(--bento-blue); border-color: #D2E1F8; }
-    .card--yellow { background: var(--bento-yellow); border-color: #F0DF9F; }
-    .card--ink { background: var(--bento-ink); border-color: #2A2F3A; color: #F4F5F7; }
+    .card.card--blue { background: var(--bento-blue); border-color: #16448F; color: #FFFFFF; }
+    .card.card--blue .eyebrow, .card.card--blue .muted, .card.card--blue .kv dt { color: rgba(255, 255, 255, 0.88); }
+    .card.card--blue .cost-row { background: rgba(15, 23, 42, 0.28); border-color: rgba(255, 255, 255, 0.22); color: #FFFFFF; }
+    .card.card--yellow { background: var(--bento-yellow); border-color: #D9AA1E; color: #141414; }
+    .card.card--yellow .eyebrow, .card.card--yellow .muted { color: rgba(20, 20, 20, 0.8); }
+    .card.card--yellow .provider-row { background: rgba(255, 255, 255, 0.88); border-color: rgba(20, 20, 20, 0.14); }
+    .card.card--ink { background: var(--bento-ink); border-color: #2A2F3A; color: #F4F5F7; }
     .card--live { background: #E9F7F0; border-color: #B4E2CA; }
     .span-6 { grid-column: span 6; }
     .span-12 { grid-column: span 12; }

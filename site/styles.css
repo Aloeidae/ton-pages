@@ -11,10 +11,10 @@
   --m-yellow: #F3C63B;
   --m-blue: #1D56B3;
 
-  /* Soft bento card tints */
-  --bento-blue: #EBF2FC;
-  --bento-yellow: #FDF5D7;
-  --bento-red: #FCECEB;
+  /* Vibrant Mondrian bento fills */
+  --bento-blue: #1D56B3;
+  --bento-yellow: #F4C430;
+  --bento-red: #D63230;
   --bento-ink: #181B22;
 
   --radius: 18px;
@@ -275,17 +275,61 @@ button {
 
 .card--blue {
   background: var(--bento-blue);
-  border-color: #D2E1F8;
+  border-color: #16448F;
+  color: #FFFFFF;
+}
+
+.card.card--blue p,
+.card.card--blue .eyebrow {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.card.card--blue .tool-link {
+  color: #FFFFFF;
+}
+
+.card.card--blue .cmd {
+  background: rgba(15, 23, 42, 0.28);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #FFFFFF;
 }
 
 .card--yellow {
   background: var(--bento-yellow);
-  border-color: #F0DF9F;
+  border-color: #D9AA1E;
+  color: #141414;
+}
+
+.card.card--yellow p,
+.card.card--yellow .eyebrow {
+  color: rgba(20, 20, 20, 0.82);
+}
+
+.card.card--yellow .cmd {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(20, 20, 20, 0.14);
+  color: #141414;
 }
 
 .card--red {
   background: var(--bento-red);
-  border-color: #F4D2CF;
+  border-color: #B32422;
+  color: #FFFFFF;
+}
+
+.card.card--red p,
+.card.card--red .eyebrow {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.card.card--red .tool-link {
+  color: #FFFFFF;
+}
+
+.card.card--red .cmd {
+  background: rgba(20, 12, 12, 0.26);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #FFFFFF;
 }
 
 .card--ink {
@@ -294,9 +338,9 @@ button {
   color: #F4F5F7;
 }
 
-.card--ink p,
-.card--ink .eyebrow {
-  color: #A6AEBC;
+.card.card--ink p,
+.card.card--ink .eyebrow {
+  color: #B4BCCB;
 }
 
 .span-7 { grid-column: span 7; }
