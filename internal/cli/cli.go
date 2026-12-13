@@ -19,7 +19,7 @@ import (
 	"github.com/Aloeidae/ton-pages/internal/verify"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -37,7 +37,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "pin":
 		err = runPin(ctx, rest, stdout, stderr)
 	case "dns-update":
-		err = runDNSUpdate(rest, stdout, stderr)
+		err = runDNSUpdate(ctx, rest, stdout, stderr)
 	case "deploy":
 		err = runDeploy(ctx, rest, stdout, stderr)
 	case "rollback":
@@ -81,14 +81,14 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  ton-pages <command> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  pack        Pack a static site into a deterministic TON Storage bag or verify one")
-	fmt.Fprintln(w, "  pin         Pin a bag across independent TON Storage providers")
-	fmt.Fprintln(w, "  dns-update  Build TON DNS record and PagesRegistry update payloads")
+	fmt.Fprintln(w, "  pack        Pack a static site into a real TON Storage bag or verify one")
+	fmt.Fprintln(w, "  pin         Pin a bag via TON Storage providers (ADNL/RLDP) or HTTP gateways")
+	fmt.Fprintln(w, "  dns-update  Build TEP-81 TON DNS and optional PagesRegistry update payloads")
 	fmt.Fprintln(w, "  deploy      Run pack, pin, release recording, DNS update, and live verification")
 	fmt.Fprintln(w, "  rollback    List releases or roll back a .ton domain to a prior verified bag")
 	fmt.Fprintln(w, "  history     Show recorded deployment history")
-	fmt.Fprintln(w, "  verify      Check live reachability and content integrity over a gateway")
-	fmt.Fprintln(w, "  status      Check active storage provider pins and expiring leases")
+	fmt.Fprintln(w, "  verify      Verify live .ton DNS records, ADNL/RLDP reachability, or HTTP gateways")
+	fmt.Fprintln(w, "  status      Check active storage provider pins, proofs, and expiring leases")
 	fmt.Fprintln(w, "  version     Print CLI version")
 }
 
@@ -98,11 +98,11 @@ func runPack(args []string, stdout, stderr io.Writer) error {
 
 	dir := fs.String("dir", "", "source static site directory")
 	out := fs.String("out", filepath.Join(".ton-pages", "bag"), "output bag directory")
-	chunkSize := fs.Int64("chunk-size", bag.DefaultChunkSize, "chunk size in bytes")
+	chunkSize := fs.Int64("chunk-size", bag.DefaultChunkSize, "TON Storage piece size in bytes")
 	spa := fs.Bool("spa", false, "enable SPA fallback routing to index.html")
 	includeDotfiles := fs.Bool("include-dotfiles", false, "include dotfiles except .git")
-	description := fs.String("description", "", "optional bag description")
-	verifyOnly := fs.Bool("verify", false, "verify an existing bag directory against its bagId")
+	description := fs.String("description", "", "optional TON Storage bag description")
+	verifyOnly := fs.Bool("verify", false, "verify an existing bag directory against its TON Storage Merkle root and bagId")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -128,7 +128,7 @@ func runPack(args []string, stdout, stderr io.Writer) error {
 		}
 		fmt.Fprintf(stdout, "VERIFIED %s\n", res.BagID)
 		fmt.Fprintf(stdout, "Files checked:  %d\n", res.CheckedFiles)
-		fmt.Fprintf(stdout, "Chunks checked: %d\n", res.CheckedChunks)
+		fmt.Fprintf(stdout, "Pieces checked: %d\n", res.CheckedChunks)
 		return nil
 	}
 
@@ -154,9 +154,10 @@ func runPack(args []string, stdout, stderr io.Writer) error {
 
 	fmt.Fprintf(stdout, "Bag ID:      %s\n", manifest.BagID)
 	fmt.Fprintf(stdout, "Merkle Root: %s\n", manifest.RootHash)
+	fmt.Fprintf(stdout, "Header Hash: %s\n", manifest.HeaderHash)
 	fmt.Fprintf(stdout, "Files:       %d\n", len(manifest.Files))
-	fmt.Fprintf(stdout, "Total Size:  %d bytes\n", manifest.TotalSize)
-	fmt.Fprintf(stdout, "Chunks:      %d (%d bytes/chunk)\n", manifest.ChunkCount, manifest.ChunkSize)
+	fmt.Fprintf(stdout, "Total Size:  %d bytes (data: %d bytes, header: %d bytes)\n", manifest.TotalSize, manifest.DataSize, manifest.HeaderSize)
+	fmt.Fprintf(stdout, "Pieces:      %d (%d bytes/piece)\n", manifest.ChunkCount, manifest.ChunkSize)
 	if manifest.Routing.SPA {
 		fmt.Fprintf(stdout, "SPA Mode:    enabled (fallback: %s)\n", fallbackLabel(manifest.Routing.Fallback))
 	}
@@ -169,14 +170,16 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	fs.SetOutput(stderr)
 
 	bagRef := fs.String("bag", "", "bagId (64 hex chars) or path to packed bag directory")
-	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider URLs")
+	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider keys (64-hex or provider:<hex>) or HTTP gateway URLs")
 	replicas := fs.Int("replicas", pinner.DefaultReplicas, "required independent replicas")
 	maxPrice := fs.Uint64("max-price-nanoton", 0, "maximum lease price per provider in nanoton (0 = unlimited)")
 	leaseDays := fs.Int("lease-days", pinner.DefaultLeaseDays, "storage lease duration in days")
+	ownerAddr := fs.String("owner-address", "", "TON wallet address that owns the on-chain Storage V1 contract (required for native TON providers)")
+	globalConfig := fs.String("global-config", "", "TON global.config.json URL or file path (defaults to mainnet for native TON providers)")
 	domain := fs.String("domain", "", "optional .ton domain to associate in state")
 	statePath := fs.String("state", filepath.Join(".ton-pages", "state.json"), "state file path")
-	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "HTTP timeout per provider request")
-	dryRun := fs.Bool("dry-run", false, "probe and select providers without uploading")
+	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "request timeout per provider")
+	dryRun := fs.Bool("dry-run", false, "probe and select providers without uploading or building contract tx")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -195,18 +198,22 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return err
 	}
 
-	var totalSize, chunkCount int64
-	var headerHash string
+	var totalSize, pieceSize, chunkCount int64
+	var headerHash, rootHash string
 	if manifest != nil {
 		totalSize = manifest.TotalSize
+		pieceSize = manifest.ChunkSize
 		chunkCount = manifest.ChunkCount
 		headerHash = manifest.HeaderHash
+		rootHash = manifest.RootHash
 	}
 
 	client := pinner.NewClient(*timeout)
 	res, pinErr := client.Pin(ctx, pinner.PinOptions{
 		BagID:           bagID,
 		BagDir:          bagDir,
+		RootHash:        rootHash,
+		PieceSize:       pieceSize,
 		TotalSize:       totalSize,
 		ChunkCount:      chunkCount,
 		HeaderHash:      headerHash,
@@ -214,6 +221,8 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		Replicas:        *replicas,
 		MaxPriceNanoton: *maxPrice,
 		LeaseDays:       *leaseDays,
+		OwnerAddress:    *ownerAddr,
+		GlobalConfig:    *globalConfig,
 		DryRun:          *dryRun,
 	})
 
@@ -229,7 +238,7 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 				return err
 			}
 		}
-		st.UpsertBag(bagID, normDomain, totalSize, chunkCount, res.Leases, time.Now().UTC().Unix())
+		st.UpsertBagMeta(bagID, normDomain, rootHash, pieceSize, totalSize, chunkCount, res.Leases, time.Now().UTC().Unix())
 		if err := pinner.SaveState(*statePath, st); err != nil {
 			return err
 		}
@@ -247,30 +256,36 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	}
 
 	if *dryRun {
-		fmt.Fprintf(stdout, "Dry-run plan for bag %s (%d replicas):\n", res.BagID, res.Replicas)
+		fmt.Fprintf(stdout, "Dry-run plan (%s) for bag %s (%d replicas):\n", res.Mode, res.BagID, res.Replicas)
 		for _, u := range res.Selected {
 			fmt.Fprintf(stdout, "  - %s\n", u)
 		}
 		return nil
 	}
 
+	fmt.Fprintf(stdout, "Mode: %s\n", res.Mode)
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintf(tw, "PROVIDER\tID\tSTATUS\tPRICE (NANOTON)\tEXPIRES\n")
 	for _, l := range res.Leases {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n",
 			l.ProviderURL,
-			l.ProviderID,
+			shortHex(l.ProviderID),
 			l.Status,
 			l.PriceNanoton,
 			formatUnix(l.ExpiresAt),
 		)
 	}
 	_ = tw.Flush()
+	if res.StorageContract != nil {
+		fmt.Fprintf(stdout, "Storage Contract: %s\n", res.StorageContract.ContractAddress)
+		fmt.Fprintf(stdout, "Funding Amount:   %d nanoton\n", res.StorageContract.FundingAmountNanoton)
+		fmt.Fprintf(stdout, "Fund Link:        %s\n", res.StorageContract.TonTransferLink)
+	}
 	fmt.Fprintf(stdout, "State updated: %s\n", *statePath)
 	return nil
 }
 
-func runDNSUpdate(args []string, stdout, stderr io.Writer) error {
+func runDNSUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("dns-update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -282,6 +297,9 @@ func runDNSUpdate(args []string, stdout, stderr io.Writer) error {
 	walletVer := fs.String("wallet-version", dns.DefaultWalletVersion, "wallet version (v5r1, v4r2)")
 	amount := fs.Uint64("amount-nanoton", dns.DefaultDNSAmountNanoton, "attached TON amount in nanoton")
 	queryID := fs.Uint64("query-id", 0, "internal message query_id")
+	globalConfig := fs.String("global-config", "", "optional TON global.config.json URL or path to inspect current on-chain DNS records")
+	liteserver := fs.String("liteserver", "", "optional single liteserver host:port:base64_pubkey to inspect on-chain DNS records")
+	timeout := fs.Duration("timeout", dns.DefaultResolveTimeout, "liteserver resolution timeout")
 	tonConnect := fs.Bool("tonconnect-link", false, "include TonConnect universal link and payload")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
@@ -300,6 +318,18 @@ func runDNSUpdate(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	var onChain *dns.ResolvedDomain
+	if strings.TrimSpace(*globalConfig) != "" || strings.TrimSpace(*liteserver) != "" {
+		onChain, err = dns.ResolveOnChain(ctx, *domain, dns.ResolveOptions{
+			GlobalConfig: *globalConfig,
+			Liteserver:   *liteserver,
+			Timeout:      *timeout,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	plan, err := dns.BuildUpdatePlan(dns.UpdateOptions{
 		Domain:            *domain,
 		BagID:             bagID,
@@ -310,6 +340,7 @@ func runDNSUpdate(args []string, stdout, stderr io.Writer) error {
 		AmountNanoton:     *amount,
 		QueryID:           *queryID,
 		IncludeTonConnect: *tonConnect,
+		OnChain:           onChain,
 	})
 	if err != nil {
 		return err
@@ -324,17 +355,18 @@ func runDNSUpdate(args []string, stdout, stderr io.Writer) error {
 }
 
 type deployOutput struct {
-	Domain          string            `json:"domain"`
-	BagID           string            `json:"bag_id"`
-	ReleaseID       string            `json:"release_id,omitempty"`
-	CommitSHA       string            `json:"commit_sha,omitempty"`
-	PinnedProviders []string          `json:"pinned_providers"`
-	DNSLink         string            `json:"dns_link"`
-	DryRun          bool              `json:"dry_run"`
-	Manifest        *bag.Manifest     `json:"manifest"`
-	Pin             *pinner.PinResult `json:"pin,omitempty"`
-	DNS             *dns.UpdatePlan   `json:"dns"`
-	Verify          *verify.Report    `json:"verify,omitempty"`
+	Domain              string            `json:"domain"`
+	BagID               string            `json:"bag_id"`
+	ReleaseID           string            `json:"release_id,omitempty"`
+	CommitSHA           string            `json:"commit_sha,omitempty"`
+	PinnedProviders     []string          `json:"pinned_providers"`
+	DNSLink             string            `json:"dns_link"`
+	StorageContractLink string            `json:"storage_contract_link,omitempty"`
+	DryRun              bool              `json:"dry_run"`
+	Manifest            *bag.Manifest     `json:"manifest"`
+	Pin                 *pinner.PinResult `json:"pin,omitempty"`
+	DNS                 *dns.UpdatePlan   `json:"dns"`
+	Verify              *verify.Report    `json:"verify,omitempty"`
 }
 
 func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -345,22 +377,26 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	domainRaw := fs.String("domain", "", "target .ton domain")
 	stateDir := fs.String("state-dir", ".ton-pages", "state directory for bag, state.json, and releases.json")
 	outDir := fs.String("out", "", "bag output directory (defaults to <state-dir>/bag)")
-	chunkSize := fs.Int64("chunk-size", bag.DefaultChunkSize, "chunk size in bytes")
+	chunkSize := fs.Int64("chunk-size", bag.DefaultChunkSize, "TON Storage piece size in bytes")
 	spa := fs.Bool("spa", false, "enable SPA fallback routing to index.html")
 	includeDotfiles := fs.Bool("include-dotfiles", false, "include dotfiles except .git")
-	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider URLs")
+	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider keys or HTTP gateway URLs")
 	replicas := fs.Int("replicas", 2, "minimum storage replicas")
 	maxPrice := fs.Uint64("max-price-nanoton", 0, "maximum lease price per provider in nanoton")
 	leaseDays := fs.Int("lease-days", pinner.DefaultLeaseDays, "storage lease duration in days")
+	ownerAddr := fs.String("owner-address", "", "TON wallet address owning the Storage V1 contract (for native TON providers)")
 	siteADNL := fs.String("site-adnl", "", "optional 64-hex ADNL address for site record")
 	dnsAddr := fs.String("dns-address", "", "optional .ton DNS NFT contract address")
 	registryAddr := fs.String("registry-address", "", "optional PagesRegistry contract address")
 	dnsWebhook := fs.String("dns-webhook", "", "optional HTTP webhook to deliver DNS update payload")
 	walletVer := fs.String("wallet-version", dns.DefaultWalletVersion, "wallet version")
 	tonConnect := fs.Bool("tonconnect-link", false, "include TonConnect link and payload")
-	verifyURL := fs.String("verify-url", "", "optional gateway URL for post-deploy verification")
+	verifyURL := fs.String("verify-url", "", "optional HTTP gateway URL for post-deploy verification")
+	globalConfig := fs.String("global-config", "", "optional TON global.config.json URL or path for native provider/DNS/ADNL operations")
+	liteserver := fs.String("liteserver", "", "optional single liteserver host:port:base64_pubkey for native DNS verification")
+	checkADNL := fs.Bool("check-adnl", false, "verify ADNL/RLDP reachability over TON DHT during post-deploy check")
 	commitSHA := fs.String("commit", "", "git commit SHA (auto-detected if omitted)")
-	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "HTTP timeout")
+	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "request timeout")
 	dryRun := fs.Bool("dry-run", false, "pack and select providers without uploading or writing history")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
@@ -398,11 +434,14 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	var pinRes *pinner.PinResult
 	pinnedURLs := []string{}
+	storageContractLink := ""
 	if len(providers) > 0 {
 		client := pinner.NewClient(*timeout)
 		pinRes, err = client.Pin(ctx, pinner.PinOptions{
 			BagID:           manifest.BagID,
 			BagDir:          bagOut,
+			RootHash:        manifest.RootHash,
+			PieceSize:       manifest.ChunkSize,
 			TotalSize:       manifest.TotalSize,
 			ChunkCount:      manifest.ChunkCount,
 			HeaderHash:      manifest.HeaderHash,
@@ -410,10 +449,15 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			Replicas:        *replicas,
 			MaxPriceNanoton: *maxPrice,
 			LeaseDays:       *leaseDays,
+			OwnerAddress:    *ownerAddr,
+			GlobalConfig:    *globalConfig,
 			DryRun:          *dryRun,
 		})
 		if err != nil {
 			return err
+		}
+		if pinRes.StorageContract != nil {
+			storageContractLink = pinRes.StorageContract.TonTransferLink
 		}
 		if *dryRun {
 			pinnedURLs = append(pinnedURLs, pinRes.Selected...)
@@ -426,7 +470,7 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			if err != nil {
 				return err
 			}
-			st.UpsertBag(manifest.BagID, domain, manifest.TotalSize, manifest.ChunkCount, pinRes.Leases, time.Now().UTC().Unix())
+			st.UpsertBagMeta(manifest.BagID, domain, manifest.RootHash, manifest.ChunkSize, manifest.TotalSize, manifest.ChunkCount, pinRes.Leases, time.Now().UTC().Unix())
 			if err := pinner.SaveState(statePath, st); err != nil {
 				return err
 			}
@@ -452,15 +496,16 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 
 	out := deployOutput{
-		Domain:          domain,
-		BagID:           manifest.BagID,
-		CommitSHA:       commit,
-		PinnedProviders: pinnedURLs,
-		DNSLink:         dnsPlan.PrimaryLink,
-		DryRun:          *dryRun,
-		Manifest:        manifest,
-		Pin:             pinRes,
-		DNS:             dnsPlan,
+		Domain:              domain,
+		BagID:               manifest.BagID,
+		CommitSHA:           commit,
+		PinnedProviders:     pinnedURLs,
+		DNSLink:             dnsPlan.PrimaryLink,
+		StorageContractLink: storageContractLink,
+		DryRun:              *dryRun,
+		Manifest:            manifest,
+		Pin:                 pinRes,
+		DNS:                 dnsPlan,
 	}
 
 	if !*dryRun {
@@ -493,11 +538,16 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 
 	var verifyErr error
-	if strings.TrimSpace(*verifyURL) != "" && !*dryRun {
+	hasVerifyTarget := strings.TrimSpace(*verifyURL) != "" || strings.TrimSpace(*liteserver) != "" || (strings.TrimSpace(*globalConfig) != "" && *checkADNL)
+	if hasVerifyTarget && !*dryRun {
 		rep, err := verify.Run(ctx, verify.Options{
 			Domain:        domain,
 			GatewayURL:    *verifyURL,
+			GlobalConfig:  *globalConfig,
+			Liteserver:    *liteserver,
+			CheckADNL:     *checkADNL,
 			ExpectedBagID: manifest.BagID,
+			ExpectedADNL:  *siteADNL,
 			Timeout:       *timeout,
 		})
 		out.Verify = rep
@@ -521,9 +571,12 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		fmt.Fprintf(stdout, "Commit:      %s\n", out.CommitSHA)
 	}
 	fmt.Fprintf(stdout, "Pinned:      %d providers\n", len(out.PinnedProviders))
+	if out.StorageContractLink != "" {
+		fmt.Fprintf(stdout, "Fund Link:   %s\n", out.StorageContractLink)
+	}
 	fmt.Fprintf(stdout, "DNS Link:    %s\n", out.DNSLink)
 	if out.Verify != nil {
-		fmt.Fprintf(stdout, "Verify:      ok=%v status=%d latency=%dms\n", out.Verify.OK, out.Verify.HTTPStatus, out.Verify.TotalLatencyMs)
+		fmt.Fprintf(stdout, "Verify:      mode=%s ok=%v status=%d latency=%dms\n", out.Verify.Mode, out.Verify.OK, out.Verify.HTTPStatus, out.Verify.TotalLatencyMs)
 	}
 	if verifyErr != nil {
 		return verifyErr
@@ -554,8 +607,9 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	registryAddr := fs.String("registry-address", "", "optional PagesRegistry contract address")
 	walletVer := fs.String("wallet-version", dns.DefaultWalletVersion, "wallet version")
 	tonConnect := fs.Bool("tonconnect-link", false, "include TonConnect link and payload")
+	globalConfig := fs.String("global-config", "", "TON global.config.json URL or file path for checking native TON providers")
 	skipPinCheck := fs.Bool("skip-pin-check", false, "skip live provider pin check")
-	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "HTTP timeout")
+	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "request timeout")
 	dryRun := fs.Bool("dry-run", false, "preview rollback without updating releases.json")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
@@ -606,8 +660,9 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		if len(bs.Leases) > 0 {
 			client := pinner.NewClient(*timeout)
 			bh := client.CheckBagHealth(ctx, bs, pinner.StatusOptions{
-				MinReplicas: *minReplicas,
-				RenewBefore: 24 * time.Hour,
+				MinReplicas:  *minReplicas,
+				RenewBefore:  24 * time.Hour,
+				GlobalConfig: *globalConfig,
 			})
 			bagHealth = &bh
 			if bh.ActiveReplicas < *minReplicas {
@@ -708,11 +763,15 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	domain := fs.String("domain", "", "target .ton domain")
 	expectedBag := fs.String("expected-bag", "", "expected 64-hex bagId")
+	expectedADNL := fs.String("expected-adnl", "", "expected 64-hex site ADNL address")
 	expectedBodyHash := fs.String("expected-body-sha256", "", "expected SHA-256 hex of HTTP response body")
 	gateway := fs.String("gateway", "", "TON HTTP gateway base URL")
 	verifyURL := fs.String("verify-url", "", "alias for --gateway")
-	reqPath := fs.String("path", "/", "request path to fetch")
-	timeout := fs.Duration("timeout", verify.DefaultTimeout, "HTTP timeout")
+	globalConfig := fs.String("global-config", "", "TON global.config.json URL or path for native liteserver DNS verification")
+	liteserver := fs.String("liteserver", "", "single TON liteserver host:port:base64_pubkey for native DNS verification")
+	checkADNL := fs.Bool("check-adnl", false, "verify ADNL/RLDP reachability via TON DHT when site ADNL record is present")
+	reqPath := fs.String("path", "/", "request path to fetch over HTTP gateway")
+	timeout := fs.Duration("timeout", verify.DefaultTimeout, "verification timeout")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -729,8 +788,12 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	rep, err := verify.Run(ctx, verify.Options{
 		Domain:             *domain,
 		GatewayURL:         gw,
+		GlobalConfig:       *globalConfig,
+		Liteserver:         *liteserver,
+		CheckADNL:          *checkADNL,
 		Path:               *reqPath,
 		ExpectedBagID:      *expectedBag,
+		ExpectedADNL:       *expectedADNL,
 		ExpectedBodySHA256: *expectedBodyHash,
 		Timeout:            *timeout,
 	})
@@ -743,13 +806,28 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return nil
 	}
 	if rep != nil {
+		fmt.Fprintf(stdout, "Mode:      %s\n", rep.Mode)
 		fmt.Fprintf(stdout, "Domain:    %s\n", rep.Domain)
-		fmt.Fprintf(stdout, "Target:    %s\n", rep.TargetURL)
-		fmt.Fprintf(stdout, "HTTP:      %d (%d bytes, total %dms)\n", rep.HTTPStatus, rep.BodyBytes, rep.TotalLatencyMs)
+		if rep.TargetURL != "" {
+			fmt.Fprintf(stdout, "Target:    %s\n", rep.TargetURL)
+		}
+		if rep.HTTPStatus > 0 {
+			fmt.Fprintf(stdout, "HTTP:      %d (%d bytes, total %dms)\n", rep.HTTPStatus, rep.BodyBytes, rep.TotalLatencyMs)
+		} else {
+			fmt.Fprintf(stdout, "Latency:   %dms\n", rep.TotalLatencyMs)
+		}
 		if rep.ObservedBagID != "" {
 			fmt.Fprintf(stdout, "Bag ID:    %s\n", rep.ObservedBagID)
 		}
-		fmt.Fprintf(stdout, "Body Hash: %s\n", rep.BodySHA256)
+		if rep.ObservedADNL != "" {
+			fmt.Fprintf(stdout, "Site ADNL: %s\n", rep.ObservedADNL)
+		}
+		if rep.ObservedADNLAddr != "" {
+			fmt.Fprintf(stdout, "Endpoint:  %s\n", rep.ObservedADNLAddr)
+		}
+		if rep.BodySHA256 != "" {
+			fmt.Fprintf(stdout, "Body Hash: %s\n", rep.BodySHA256)
+		}
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintf(tw, "STAGE\tOK\tLATENCY\tDETAIL\n")
 		for _, st := range rep.Stages {
@@ -767,7 +845,8 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	statePath := fs.String("state", filepath.Join(".ton-pages", "state.json"), "state file path")
 	minReplicas := fs.Int("min-replicas", 2, "minimum active replicas required per bag")
 	renewBefore := fs.Duration("renew-before", 72*time.Hour, "flag leases expiring within this window")
-	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "HTTP timeout per provider probe")
+	globalConfig := fs.String("global-config", "", "TON global.config.json URL or path for native TON Storage provider checks")
+	timeout := fs.Duration("timeout", pinner.DefaultTimeout, "timeout per provider probe")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -780,8 +859,9 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	client := pinner.NewClient(*timeout)
 	report := client.CheckStatus(ctx, st, pinner.StatusOptions{
-		MinReplicas: *minReplicas,
-		RenewBefore: *renewBefore,
+		MinReplicas:  *minReplicas,
+		RenewBefore:  *renewBefore,
+		GlobalConfig: *globalConfig,
 	})
 
 	if *jsonOut {
@@ -839,22 +919,29 @@ func resolveBagInput(ref string) (bagID string, bagDir string, manifest *bag.Man
 }
 
 func printDNSPlan(w io.Writer, plan *dns.UpdatePlan) {
-	fmt.Fprintf(w, "Domain:           %s\n", plan.Domain)
-	fmt.Fprintf(w, "Domain Hash:      %s\n", plan.DomainHash)
-	fmt.Fprintf(w, "Bag ID:           %s\n", plan.BagID)
-	fmt.Fprintf(w, "Wallet Version:   %s\n", plan.WalletVersion)
-	fmt.Fprintf(w, "Storage Key:      %s (sha256(\"storage\"))\n", plan.StorageRecord.CategoryKeyHex)
-	fmt.Fprintf(w, "Storage BOC Hex:  %s\n", plan.StorageRecord.BOCHex)
-	fmt.Fprintf(w, "Transfer Link:    %s\n", plan.StorageRecord.TonTransferLink)
-	if plan.SiteRecord != nil {
-		fmt.Fprintf(w, "Site Key:         %s (sha256(\"site\"))\n", plan.SiteRecord.CategoryKeyHex)
-		fmt.Fprintf(w, "Site ADNL:        %s\n", plan.SiteADNL)
-		fmt.Fprintf(w, "Site Link:        %s\n", plan.SiteRecord.TonTransferLink)
+	fmt.Fprintf(w, "Domain:             %s\n", plan.Domain)
+	fmt.Fprintf(w, "Domain Hash:        %s\n", plan.DomainHash)
+	fmt.Fprintf(w, "Bag ID:             %s\n", plan.BagID)
+	fmt.Fprintf(w, "Wallet Version:     %s\n", plan.WalletVersion)
+	if plan.OnChain != nil {
+		fmt.Fprintf(w, "Live On-Chain Bag:  %s\n", fallbackDash(plan.OnChain.EffectiveBagID()))
+		fmt.Fprintf(w, "Live On-Chain ADNL: %s\n", fallbackDash(plan.OnChain.SiteADNL))
 	}
-	fmt.Fprintf(w, "Registry Op:      %s (%s)\n", plan.RegistryMessage.Operation, plan.RegistryMessage.OpCodeHex)
-	fmt.Fprintf(w, "Registry BOC Hex: %s\n", plan.RegistryMessage.BOCHex)
+	fmt.Fprintf(w, "Storage Key:        %s (sha256(\"storage\"))\n", plan.StorageRecord.CategoryKeyHex)
+	fmt.Fprintf(w, "Storage BOC Hex:    %s\n", plan.StorageRecord.BOCHex)
+	fmt.Fprintf(w, "Transfer Link:      %s\n", plan.StorageRecord.TonTransferLink)
+	if plan.SiteStorageRecord != nil {
+		fmt.Fprintf(w, "Site Storage Link:  %s\n", plan.SiteStorageRecord.TonTransferLink)
+	}
+	if plan.SiteRecord != nil {
+		fmt.Fprintf(w, "Site Key:           %s (sha256(\"site\"))\n", plan.SiteRecord.CategoryKeyHex)
+		fmt.Fprintf(w, "Site ADNL:          %s\n", plan.SiteADNL)
+		fmt.Fprintf(w, "Site Link:          %s\n", plan.SiteRecord.TonTransferLink)
+	}
+	fmt.Fprintf(w, "Registry Op:        %s (%s)\n", plan.RegistryMessage.Operation, plan.RegistryMessage.OpCodeHex)
+	fmt.Fprintf(w, "Registry BOC Hex:   %s\n", plan.RegistryMessage.BOCHex)
 	if plan.TonConnect != nil {
-		fmt.Fprintf(w, "TonConnect Link:  %s\n", plan.TonConnect.UniversalLink)
+		fmt.Fprintf(w, "TonConnect Link:    %s\n", plan.TonConnect.UniversalLink)
 	}
 }
 

@@ -6,7 +6,11 @@ const ERR_NOT_FOUND = 404;
 const ERR_NO_PREVIOUS = 409;
 const ERR_UNKNOWN_OP = 0xFFFF;
 
+// Bounded per-domain ring buffer caps on-chain storage rent to O(1) cells per domain.
+const MAX_HISTORY_ENTRIES: uint32 = 8;
+
 struct ReleaseEntry {
+    releaseIndex: uint32
     bagId: uint256
     updatedAt: uint64
 }
@@ -84,9 +88,11 @@ fun onInternalMessage(in: InMessage) {
                     history: createEmptyMap(),
                 };
 
+            val slot = rec.releaseCount % MAX_HISTORY_ENTRIES;
             rec.previousBagId = rec.activeBagId;
             rec.activeBagId = msg.bagId;
-            rec.history.set(rec.releaseCount, {
+            rec.history.set(slot, {
+                releaseIndex: rec.releaseCount,
                 bagId: msg.bagId,
                 updatedAt: nowTs,
             });
@@ -108,9 +114,11 @@ fun onInternalMessage(in: InMessage) {
             assert (targetBag != 0) throw ERR_NO_PREVIOUS;
 
             val nowTs = blockchain.now() as uint64;
+            val slot = rec.releaseCount % MAX_HISTORY_ENTRIES;
             rec.previousBagId = rec.activeBagId;
             rec.activeBagId = targetBag;
-            rec.history.set(rec.releaseCount, {
+            rec.history.set(slot, {
+                releaseIndex: rec.releaseCount,
                 bagId: targetBag,
                 updatedAt: nowTs,
             });
@@ -143,7 +151,7 @@ get fun getCurrentRelease(domainHash: uint256): (uint256, uint256, uint32, uint6
     return (rec.activeBagId, rec.previousBagId, rec.releaseCount, rec.updatedAt);
 }
 
-// TVM bools: -1 = found, 0 = not found.
+// TVM bools: -1 = found, 0 = not found (or evicted from the 8-slot ring buffer).
 get fun getReleaseByIndex(domainHash: uint256, index: uint32): (int, uint256, uint64) {
     val st = lazy Storage.load();
     val existing = st.domains.get(domainHash);
@@ -151,12 +159,20 @@ get fun getReleaseByIndex(domainHash: uint256, index: uint32): (int, uint256, ui
         return (0, 0, 0);
     }
     val rec = existing.loadValue().load();
-    val entry = rec.history.get(index);
+    val slot = index % MAX_HISTORY_ENTRIES;
+    val entry = rec.history.get(slot);
     if (!entry.isFound) {
         return (0, 0, 0);
     }
     val rel = entry.loadValue();
+    if (rel.releaseIndex != index) {
+        return (0, 0, 0);
+    }
     return (-1, rel.bagId, rel.updatedAt);
+}
+
+get fun getMaxHistoryEntries(): uint32 {
+    return MAX_HISTORY_ENTRIES;
 }
 
 get fun getOwner(): address {

@@ -5,12 +5,33 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Aloeidae/ton-pages/internal/dns"
 )
+
+type stubNativeResolver struct {
+	res *dns.ResolvedDomain
+	err error
+}
+
+func (s stubNativeResolver) Resolve(_ context.Context, _ string) (*dns.ResolvedDomain, error) {
+	return s.res, s.err
+}
+
+type stubADNLProber struct {
+	res *ADNLProbeResult
+	err error
+}
+
+func (s stubADNLProber) ProbeADNL(_ context.Context, _ string) (*ADNLProbeResult, error) {
+	return s.res, s.err
+}
 
 func TestVerifySuccessWithDNSAndHeaderIntegrity(t *testing.T) {
 	body := []byte("<!doctype html><h1>TON Site Live</h1>")
@@ -52,11 +73,80 @@ func TestVerifySuccessWithDNSAndHeaderIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify failed: %v", err)
 	}
-	if !rep.OK || rep.HTTPStatus != 200 || rep.ObservedBagID != bagID || rep.BodySHA256 != bodyHex {
+	if rep.Mode != "http-gateway" || !rep.OK || rep.HTTPStatus != 200 || rep.ObservedBagID != bagID || rep.BodySHA256 != bodyHex {
 		t.Fatalf("unexpected verify report: %+v", rep)
 	}
 	if len(rep.Stages) != 4 {
 		t.Fatalf("expected 4 stages, got %d", len(rep.Stages))
+	}
+}
+
+func TestVerifyNativeOnChainDNSAndADNLProbe(t *testing.T) {
+	bagID := strings.Repeat("aa", 32)
+	adnlID := strings.Repeat("bb", 32)
+
+	rep, err := Run(context.Background(), Options{
+		Domain:        "site.ton",
+		ExpectedBagID: bagID,
+		ExpectedADNL:  adnlID,
+		CheckADNL:     true,
+		NativeResolver: stubNativeResolver{
+			res: &dns.ResolvedDomain{
+				Domain:         "site.ton",
+				SiteRecordType: "adnl",
+				SiteADNL:       adnlID,
+				StorageBagID:   bagID,
+			},
+		},
+		ADNLProber: stubADNLProber{
+			res: &ADNLProbeResult{
+				Endpoint:     "203.0.113.10:4433",
+				Transport:    "adnl/rldp2",
+				Capabilities: 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("native verify failed: %v", err)
+	}
+	if rep.Mode != "ton-native" || !rep.OK || rep.ObservedBagID != bagID || rep.ObservedADNL != adnlID || rep.ObservedADNLAddr != "203.0.113.10:4433" {
+		t.Fatalf("unexpected native report: %+v", rep)
+	}
+	if len(rep.Stages) != 3 {
+		t.Fatalf("expected 3 stages (dns, adnl, integrity), got %d", len(rep.Stages))
+	}
+
+	// Mismatched on-chain BagID must fail.
+	badRep, err := Run(context.Background(), Options{
+		Domain:        "site.ton",
+		ExpectedBagID: strings.Repeat("cc", 32),
+		NativeResolver: stubNativeResolver{
+			res: &dns.ResolvedDomain{
+				Domain:       "site.ton",
+				StorageBagID: bagID,
+			},
+		},
+	})
+	if err == nil || badRep.OK {
+		t.Fatalf("expected mismatch error, got rep=%+v", badRep)
+	}
+
+	// Failed ADNL reachability probe must fail.
+	adnlFailRep, err := Run(context.Background(), Options{
+		Domain:    "site.ton",
+		CheckADNL: true,
+		NativeResolver: stubNativeResolver{
+			res: &dns.ResolvedDomain{
+				Domain:   "site.ton",
+				SiteADNL: adnlID,
+			},
+		},
+		ADNLProber: stubADNLProber{
+			err: errors.New("dht timeout"),
+		},
+	})
+	if err == nil || adnlFailRep.OK {
+		t.Fatalf("expected adnl probe failure, got rep=%+v", adnlFailRep)
 	}
 }
 

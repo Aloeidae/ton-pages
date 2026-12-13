@@ -1,5 +1,5 @@
 name: "TON Pages Deploy"
-description: "Pack a static site into a deterministic TON Storage bag, pin across providers, and build .ton DNS update payloads"
+description: "Pack a static site into a standard TON Storage bag, pin across providers, and build TEP-81 .ton DNS update payloads"
 
 inputs:
   dir:
@@ -9,7 +9,11 @@ inputs:
     description: "Target .ton domain (for example myapp.ton)"
     required: true
   providers:
-    description: "Comma-separated TON Storage provider HTTP endpoints"
+    description: "Comma-separated TON Storage provider keys (64-hex or provider:<hex>) or HTTP gateway URLs"
+    required: false
+    default: ""
+  owner-address:
+    description: "TON wallet address owning the Storage V1 contract (required for native TON Storage provider keys)"
     required: false
     default: ""
   replicas:
@@ -21,9 +25,21 @@ inputs:
     required: false
     default: "false"
   verify-url:
-    description: "Optional gateway URL for post-deploy reachability check"
+    description: "Optional HTTP gateway URL for post-deploy reachability check"
     required: false
     default: ""
+  global-config:
+    description: "Optional TON global.config.json URL or path for native provider, DNS, and ADNL operations"
+    required: false
+    default: ""
+  liteserver:
+    description: "Optional single liteserver host:port:base64_pubkey for native on-chain DNS verification"
+    required: false
+    default: ""
+  check-adnl:
+    description: "Verify ADNL/RLDP2 reachability over TON DHT during post-deploy verification (true/false)"
+    required: false
+    default: "false"
   dry-run:
     description: "Pack and select providers without uploading or writing history (true/false)"
     required: false
@@ -31,7 +47,7 @@ inputs:
   go-version:
     description: "Go version used to build ton-pages"
     required: false
-    default: "1.22"
+    default: "1.26"
 
 outputs:
   bag-id:
@@ -41,11 +57,14 @@ outputs:
     description: "Recorded release identifier (empty on dry-run)"
     value: ${{ steps.deploy.outputs.release-id }}
   pinned-providers:
-    description: "Comma-separated list of pinned storage provider URLs"
+    description: "Comma-separated list of pinned storage providers"
     value: ${{ steps.deploy.outputs.pinned-providers }}
   dns-link:
     description: "ton://transfer deep link for updating the .ton DNS storage record"
     value: ${{ steps.deploy.outputs.dns-link }}
+  storage-contract-link:
+    description: "ton://transfer deep link for deploying and funding the TON Storage V1 contract (native provider mode)"
+    value: ${{ steps.deploy.outputs.storage-contract-link }}
 
 runs:
   using: "composite"
@@ -72,9 +91,13 @@ runs:
         INPUT_DIR: ${{ inputs.dir }}
         INPUT_DOMAIN: ${{ inputs.domain }}
         INPUT_PROVIDERS: ${{ inputs.providers }}
+        INPUT_OWNER_ADDRESS: ${{ inputs.owner-address }}
         INPUT_REPLICAS: ${{ inputs.replicas }}
         INPUT_SPA: ${{ inputs.spa }}
         INPUT_VERIFY_URL: ${{ inputs.verify-url }}
+        INPUT_GLOBAL_CONFIG: ${{ inputs.global-config }}
+        INPUT_LITESERVER: ${{ inputs.liteserver }}
+        INPUT_CHECK_ADNL: ${{ inputs.check-adnl }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
       run: |
         set -euo pipefail
@@ -82,11 +105,23 @@ runs:
         if [ -n "$INPUT_PROVIDERS" ]; then
           args+=(--providers "$INPUT_PROVIDERS")
         fi
+        if [ -n "$INPUT_OWNER_ADDRESS" ]; then
+          args+=(--owner-address "$INPUT_OWNER_ADDRESS")
+        fi
         if [ "$INPUT_SPA" = "true" ]; then
           args+=(--spa)
         fi
         if [ -n "$INPUT_VERIFY_URL" ]; then
           args+=(--verify-url "$INPUT_VERIFY_URL")
+        fi
+        if [ -n "$INPUT_GLOBAL_CONFIG" ]; then
+          args+=(--global-config "$INPUT_GLOBAL_CONFIG")
+        fi
+        if [ -n "$INPUT_LITESERVER" ]; then
+          args+=(--liteserver "$INPUT_LITESERVER")
+        fi
+        if [ "$INPUT_CHECK_ADNL" = "true" ]; then
+          args+=(--check-adnl)
         fi
         if [ "$INPUT_DRY_RUN" = "true" ]; then
           args+=(--dry-run)
@@ -99,12 +134,14 @@ runs:
         release_id="$(jq -r '.release_id // ""' "$out_file")"
         pinned="$(jq -r '(.pinned_providers // []) | join(",")' "$out_file")"
         dns_link="$(jq -r '.dns_link // ""' "$out_file")"
+        storage_link="$(jq -r '.storage_contract_link // ""' "$out_file")"
 
         {
           echo "bag-id=${bag_id}"
           echo "release-id=${release_id}"
           echo "pinned-providers=${pinned}"
           echo "dns-link=${dns_link}"
+          echo "storage-contract-link=${storage_link}"
         } >> "$GITHUB_OUTPUT"
 
         {

@@ -3,8 +3,9 @@ package bag
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
-	"encoding/binary"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,14 +18,22 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/xssnick/tonutils-go/tl"
+	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-storage/storage"
 )
 
 const (
-	DefaultChunkSize int64 = 128 * 1024
-	MaxChunkSize     int64 = 64 * 1024 * 1024
-	FormatVersion          = "ton-pages-bag-v1"
-	ManifestFileName       = "manifest.json"
-	ArchiveFileName        = "bag.bin"
+	DefaultChunkSize      int64 = 128 * 1024
+	MaxChunkSize          int64 = 8 * 1024 * 1024
+	FormatVersion               = "ton-storage-v1"
+	ManifestFileName            = "manifest.json"
+	TorrentInfoFileName         = "torrent.info.boc"
+	TorrentHeaderFileName       = "torrent.header.tl"
+	FilesDirName                = "files"
 )
 
 type PackOptions struct {
@@ -57,25 +66,20 @@ type RoutingConfig struct {
 }
 
 type Manifest struct {
-	Version     string        `json:"version"`
-	BagID       string        `json:"bag_id"`
-	ChunkSize   int64         `json:"chunk_size"`
-	TotalSize   int64         `json:"total_size"`
-	ChunkCount  int64         `json:"chunk_count"`
-	RootHash    string        `json:"root_hash"`
-	HeaderSize  int64         `json:"header_size"`
-	HeaderHash  string        `json:"header_hash"`
-	Description string        `json:"description,omitempty"`
-	Routing     RoutingConfig `json:"routing"`
-	Files       []FileEntry   `json:"files"`
-	ChunkHashes []string      `json:"chunk_hashes"`
-}
-
-type canonicalHeader struct {
-	Version   string        `json:"version"`
-	ChunkSize int64         `json:"chunk_size"`
-	Routing   RoutingConfig `json:"routing"`
-	Files     []FileEntry   `json:"files"`
+	Version       string        `json:"version"`
+	BagID         string        `json:"bag_id"`
+	ChunkSize     int64         `json:"chunk_size"`
+	TotalSize     int64         `json:"total_size"`
+	DataSize      int64         `json:"data_size"`
+	ChunkCount    int64         `json:"chunk_count"`
+	RootHash      string        `json:"root_hash"`
+	HeaderSize    int64         `json:"header_size"`
+	HeaderHash    string        `json:"header_hash"`
+	InfoBOCBase64 string        `json:"info_boc_base64"`
+	Description   string        `json:"description,omitempty"`
+	Routing       RoutingConfig `json:"routing"`
+	Files         []FileEntry   `json:"files"`
+	ChunkHashes   []string      `json:"chunk_hashes"`
 }
 
 type VerifyResult struct {
@@ -92,6 +96,95 @@ type scannedFile struct {
 	relPath string
 	absPath string
 	size    int64
+}
+
+type localFileRef struct {
+	name string
+	path string
+	size uint64
+}
+
+func (f localFileRef) GetName() string { return f.name }
+func (f localFileRef) GetSize() uint64 { return f.size }
+
+func (f localFileRef) CreateReader() (io.ReaderAt, func() error, error) {
+	fl, err := os.Open(f.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fl, fl.Close, nil
+}
+
+type memBagStorage struct {
+	mu              sync.RWMutex
+	forcedPieceSize uint32
+	pieces          map[uint32]*storage.PieceInfo
+	activeFiles     []uint32
+}
+
+func newMemBagStorage(pieceSize uint32) *memBagStorage {
+	return &memBagStorage{
+		forcedPieceSize: pieceSize,
+		pieces:          make(map[uint32]*storage.PieceInfo),
+	}
+}
+
+func (m *memBagStorage) GetFS() storage.FS                              { return nil }
+func (m *memBagStorage) GetAll() []*storage.Torrent                     { return nil }
+func (m *memBagStorage) GetTorrentByOverlay([]byte) *storage.Torrent    { return nil }
+func (m *memBagStorage) SetTorrent(*storage.Torrent) error              { return nil }
+func (m *memBagStorage) UpdateUploadStats([]byte, uint64) error         { return nil }
+func (m *memBagStorage) VerifyOnStartup() bool                          { return false }
+func (m *memBagStorage) GetForcedPieceSize() uint32                     { return m.forcedPieceSize }
+
+func (m *memBagStorage) SetActiveFiles(_ []byte, ids []uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeFiles = append([]uint32(nil), ids...)
+	return nil
+}
+
+func (m *memBagStorage) GetActiveFiles(_ []byte) ([]uint32, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]uint32(nil), m.activeFiles...), nil
+}
+
+func (m *memBagStorage) SetPiece(_ []byte, id uint32, p *storage.PieceInfo) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pieces[id] = p
+	return nil
+}
+
+func (m *memBagStorage) GetPiece(_ []byte, id uint32) (*storage.PieceInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.pieces[id]
+	if !ok {
+		return nil, fmt.Errorf("piece %d not found", id)
+	}
+	return p, nil
+}
+
+func (m *memBagStorage) RemovePiece(_ []byte, id uint32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.pieces, id)
+	return nil
+}
+
+func (m *memBagStorage) PiecesMask(_ []byte, num uint32) []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := (num + 7) / 8
+	mask := make([]byte, n)
+	for id := range m.pieces {
+		if id < num {
+			mask[id/8] |= 1 << (id % 8)
+		}
+	}
+	return mask
 }
 
 func Pack(opts PackOptions) (*Manifest, error) {
@@ -134,77 +227,91 @@ func Pack(opts PackOptions) (*Manifest, error) {
 		return nil, fmt.Errorf("source directory %q contains no files", opts.SourceDir)
 	}
 
-	if err := os.MkdirAll(outAbs, 0o755); err != nil {
-		return nil, fmt.Errorf("create output directory: %w", err)
+	filesRoot := filepath.Join(outAbs, FilesDirName)
+	if err := os.RemoveAll(filesRoot); err != nil {
+		return nil, fmt.Errorf("clean files directory: %w", err)
 	}
-
-	archivePath := filepath.Join(outAbs, ArchiveFileName)
-	archiveFile, err := os.Create(archivePath)
-	if err != nil {
-		return nil, fmt.Errorf("create archive %q: %w", archivePath, err)
+	if err := os.MkdirAll(filesRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("create files directory: %w", err)
 	}
 
 	files := make([]FileEntry, 0, len(scanned))
-	chunker := newChunkHasher(chunkSize)
-	var offset int64
+	refs := make([]storage.FileRef, 0, len(scanned))
+	var dataOffset int64
 	var redirects []RedirectRule
 	hasIndexHTML := false
 
-	writeErr := func() error {
-		defer archiveFile.Close()
-		bufWriter := bufio.NewWriterSize(archiveFile, 64*1024)
-
-		for _, sf := range scanned {
-			if sf.relPath == "index.html" {
-				hasIndexHTML = true
-			}
-			f, err := os.Open(sf.absPath)
-			if err != nil {
-				return fmt.Errorf("open %q: %w", sf.relPath, err)
-			}
-
-			fileHash := sha256.New()
-			var redirectBuf bytes.Buffer
-			writers := []io.Writer{bufWriter, chunker, fileHash}
-			if sf.relPath == "_redirects" {
-				writers = append(writers, &redirectBuf)
-			}
-
-			written, copyErr := io.Copy(io.MultiWriter(writers...), f)
-			closeErr := f.Close()
-			if copyErr != nil {
-				return fmt.Errorf("read %q: %w", sf.relPath, copyErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("close %q: %w", sf.relPath, closeErr)
-			}
-
-			if sf.relPath == "_redirects" {
-				redirects = parseRedirects(redirectBuf.Bytes())
-			}
-
-			files = append(files, FileEntry{
-				Path:     sf.relPath,
-				Size:     written,
-				Offset:   offset,
-				SHA256:   hex.EncodeToString(fileHash.Sum(nil)),
-				MIMEType: detectMIME(sf.relPath),
-			})
-			offset += written
+	for _, sf := range scanned {
+		if sf.relPath == "index.html" {
+			hasIndexHTML = true
 		}
 
-		if err := bufWriter.Flush(); err != nil {
-			return fmt.Errorf("flush archive: %w", err)
+		dstPath := filepath.Join(filesRoot, filepath.FromSlash(sf.relPath))
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create parent dir for %q: %w", sf.relPath, err)
 		}
-		return nil
-	}()
-	if writeErr != nil {
-		return nil, writeErr
+
+		written, fileSHA, redirectRaw, err := copyAndHashFile(sf.absPath, dstPath, sf.relPath == "_redirects")
+		if err != nil {
+			return nil, fmt.Errorf("copy %q: %w", sf.relPath, err)
+		}
+		if sf.relPath == "_redirects" {
+			redirects = parseRedirects(redirectRaw)
+		}
+
+		files = append(files, FileEntry{
+			Path:     sf.relPath,
+			Size:     written,
+			Offset:   dataOffset,
+			SHA256:   hex.EncodeToString(fileSHA[:]),
+			MIMEType: detectMIME(sf.relPath),
+		})
+		refs = append(refs, localFileRef{
+			name: sf.relPath,
+			path: dstPath,
+			size: uint64(written),
+		})
+		dataOffset += written
 	}
 
-	chunkHashes := chunker.Finalize()
-	tree := BuildMerkleTree(chunkHashes)
-	rootHash := tree.Root()
+	memDB := newMemBagStorage(uint32(chunkSize))
+	initialHeader := &storage.TorrentHeader{
+		DirNameSize: 0,
+		DirName:     []byte{},
+	}
+	torrent, err := storage.CreateTorrentWithInitialHeader(
+		context.Background(),
+		filesRoot,
+		opts.Description,
+		initialHeader,
+		memDB,
+		nil,
+		refs,
+		nil,
+		false,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create ton storage torrent: %w", err)
+	}
+
+	headerBytes, err := tl.Serialize(torrent.Header, true)
+	if err != nil {
+		return nil, fmt.Errorf("serialize torrent header: %w", err)
+	}
+	infoCell, err := tlb.ToCell(torrent.Info)
+	if err != nil {
+		return nil, fmt.Errorf("serialize torrent info cell: %w", err)
+	}
+	infoBOC := infoCell.ToBOC()
+
+	chunkHashes, err := hashStreamPieces(headerBytes, filesRoot, files, chunkSize)
+	if err != nil {
+		return nil, fmt.Errorf("compute piece hashes: %w", err)
+	}
+	chunkHexes := make([]string, len(chunkHashes))
+	for i, h := range chunkHashes {
+		chunkHexes[i] = hex.EncodeToString(h[:])
+	}
 
 	routing := RoutingConfig{
 		SPA:       opts.SPA,
@@ -214,31 +321,28 @@ func Pack(opts PackOptions) (*Manifest, error) {
 		routing.Fallback = "index.html"
 	}
 
-	headerBytes, headerHash, err := encodeCanonicalHeader(chunkSize, routing, files)
-	if err != nil {
-		return nil, err
-	}
-
-	chunkHexes := make([]string, len(chunkHashes))
-	for i, h := range chunkHashes {
-		chunkHexes[i] = hex.EncodeToString(h[:])
-	}
-
-	bagID := computeBagID(chunkSize, offset, int64(len(chunkHashes)), rootHash, int64(len(headerBytes)), headerHash, opts.Description)
-
 	manifest := &Manifest{
-		Version:     FormatVersion,
-		BagID:       hex.EncodeToString(bagID[:]),
-		ChunkSize:   chunkSize,
-		TotalSize:   offset,
-		ChunkCount:  int64(len(chunkHashes)),
-		RootHash:    hex.EncodeToString(rootHash[:]),
-		HeaderSize:  int64(len(headerBytes)),
-		HeaderHash:  hex.EncodeToString(headerHash[:]),
-		Description: opts.Description,
-		Routing:     routing,
-		Files:       files,
-		ChunkHashes: chunkHexes,
+		Version:       FormatVersion,
+		BagID:         hex.EncodeToString(torrent.BagID),
+		ChunkSize:     int64(torrent.Info.PieceSize),
+		TotalSize:     int64(torrent.Info.FileSize),
+		DataSize:      dataOffset,
+		ChunkCount:    int64(torrent.Info.PiecesNum()),
+		RootHash:      hex.EncodeToString(torrent.Info.RootHash),
+		HeaderSize:    int64(torrent.Info.HeaderSize),
+		HeaderHash:    hex.EncodeToString(torrent.Info.HeaderHash),
+		InfoBOCBase64: base64.StdEncoding.EncodeToString(infoBOC),
+		Description:   opts.Description,
+		Routing:       routing,
+		Files:         files,
+		ChunkHashes:   chunkHexes,
+	}
+
+	if err := os.WriteFile(filepath.Join(outAbs, TorrentInfoFileName), infoBOC, 0o644); err != nil {
+		return nil, fmt.Errorf("write torrent info boc: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(outAbs, TorrentHeaderFileName), headerBytes, 0o644); err != nil {
+		return nil, fmt.Errorf("write torrent header: %w", err)
 	}
 
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
@@ -280,6 +384,26 @@ func LoadManifest(bagDirOrFile string) (*Manifest, string, error) {
 	return &m, bagDir, nil
 }
 
+func LoadTorrentInfo(bagDir string) (*storage.TorrentInfo, *cell.Cell, error) {
+	raw, err := os.ReadFile(filepath.Join(bagDir, TorrentInfoFileName))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read torrent info boc: %w", err)
+	}
+	c, err := cell.FromBOC(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse torrent info boc: %w", err)
+	}
+	slice, err := c.BeginParse()
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin parse torrent info cell: %w", err)
+	}
+	var ti storage.TorrentInfo
+	if err := tlb.LoadFromCell(&ti, slice); err != nil {
+		return nil, nil, fmt.Errorf("decode torrent info cell: %w", err)
+	}
+	return &ti, c, nil
+}
+
 func Verify(bagDir string) (*VerifyResult, error) {
 	m, resolvedDir, err := LoadManifest(bagDir)
 	if err != nil {
@@ -299,100 +423,151 @@ func Verify(bagDir string) (*VerifyResult, error) {
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
 
-	archivePath := filepath.Join(resolvedDir, ArchiveFileName)
-	archiveInfo, err := os.Stat(archivePath)
+	ti, infoCell, err := LoadTorrentInfo(resolvedDir)
 	if err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("stat archive: %v", err))
+		res.Errors = append(res.Errors, err.Error())
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
-	if archiveInfo.Size() != m.TotalSize {
-		res.Errors = append(res.Errors, fmt.Sprintf("archive size mismatch: got %d, want %d", archiveInfo.Size(), m.TotalSize))
+
+	infoBagID := hex.EncodeToString(infoCell.Hash())
+	if !strings.EqualFold(infoBagID, m.BagID) {
+		res.Errors = append(res.Errors, fmt.Sprintf("torrent.info.boc bag_id mismatch: got %s, want %s", infoBagID, m.BagID))
+	}
+	if int64(ti.PieceSize) != m.ChunkSize {
+		res.Errors = append(res.Errors, fmt.Sprintf("piece size mismatch: boc=%d, manifest=%d", ti.PieceSize, m.ChunkSize))
+	}
+	if int64(ti.FileSize) != m.TotalSize {
+		res.Errors = append(res.Errors, fmt.Sprintf("total size mismatch: boc=%d, manifest=%d", ti.FileSize, m.TotalSize))
+	}
+	if int64(ti.HeaderSize) != m.HeaderSize {
+		res.Errors = append(res.Errors, fmt.Sprintf("header size mismatch: boc=%d, manifest=%d", ti.HeaderSize, m.HeaderSize))
+	}
+	if !strings.EqualFold(hex.EncodeToString(ti.HeaderHash), m.HeaderHash) {
+		res.Errors = append(res.Errors, fmt.Sprintf("header hash mismatch: boc=%x, manifest=%s", ti.HeaderHash, m.HeaderHash))
+	}
+	if !strings.EqualFold(hex.EncodeToString(ti.RootHash), m.RootHash) {
+		res.Errors = append(res.Errors, fmt.Sprintf("root hash mismatch: boc=%x, manifest=%s", ti.RootHash, m.RootHash))
 	}
 
-	f, err := os.Open(archivePath)
+	headerRaw, err := os.ReadFile(filepath.Join(resolvedDir, TorrentHeaderFileName))
 	if err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("open archive: %v", err))
+		res.Errors = append(res.Errors, fmt.Sprintf("read torrent header: %v", err))
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
-	defer f.Close()
-
-	chunker := newChunkHasher(m.ChunkSize)
-	if _, err := io.Copy(chunker, f); err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("read archive: %v", err))
+	var hdr storage.TorrentHeader
+	if _, err := tl.Parse(&hdr, headerRaw, true); err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("parse torrent header: %v", err))
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
-	computedChunks := chunker.Finalize()
-	res.CheckedChunks = int64(len(computedChunks))
-
-	if int64(len(computedChunks)) != m.ChunkCount {
-		res.Errors = append(res.Errors, fmt.Sprintf("chunk count mismatch: got %d, want %d", len(computedChunks), m.ChunkCount))
+	hdrSum := sha256.Sum256(headerRaw)
+	if !bytes.Equal(hdrSum[:], ti.HeaderHash) {
+		res.Errors = append(res.Errors, fmt.Sprintf("torrent header sha256 mismatch: got %x, want %x", hdrSum, ti.HeaderHash))
 	}
-	if len(computedChunks) != len(m.ChunkHashes) {
-		res.Errors = append(res.Errors, fmt.Sprintf("chunk hash list mismatch: got %d, want %d", len(computedChunks), len(m.ChunkHashes)))
-	} else {
-		for i, h := range computedChunks {
-			gotHex := hex.EncodeToString(h[:])
-			if gotHex != m.ChunkHashes[i] {
-				res.Errors = append(res.Errors, fmt.Sprintf("chunk %d hash mismatch", i))
-			}
-		}
+	if uint64(len(headerRaw)) != ti.HeaderSize {
+		res.Errors = append(res.Errors, fmt.Sprintf("torrent header size mismatch: got %d, want %d", len(headerRaw), ti.HeaderSize))
 	}
 
-	tree := BuildMerkleTree(computedChunks)
-	computedRoot := tree.Root()
-	computedRootHex := hex.EncodeToString(computedRoot[:])
-	if computedRootHex != m.RootHash {
-		res.Errors = append(res.Errors, fmt.Sprintf("merkle root mismatch: got %s, want %s", computedRootHex, m.RootHash))
-	}
-
+	filesRoot := filepath.Join(resolvedDir, FilesDirName)
+	refs := make([]storage.FileRef, 0, len(m.Files))
 	var expectedOffset int64
 	for _, entry := range m.Files {
 		if entry.Offset != expectedOffset {
 			res.Errors = append(res.Errors, fmt.Sprintf("file %q offset mismatch: got %d, want %d", entry.Path, entry.Offset, expectedOffset))
 		}
-		if entry.Size < 0 || entry.Offset < 0 || entry.Offset+entry.Size > archiveInfo.Size() {
-			res.Errors = append(res.Errors, fmt.Sprintf("file %q range [%d, %d) exceeds archive size %d", entry.Path, entry.Offset, entry.Offset+entry.Size, archiveInfo.Size()))
+		filePath, err := safeJoin(filesRoot, entry.Path)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("unsafe file path %q: %v", entry.Path, err))
 			continue
 		}
-		sr := io.NewSectionReader(f, entry.Offset, entry.Size)
-		fh := sha256.New()
-		if _, err := io.Copy(fh, sr); err != nil {
+		fi, err := os.Stat(filePath)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("stat file %q: %v", entry.Path, err))
+			continue
+		}
+		if fi.Size() != entry.Size {
+			res.Errors = append(res.Errors, fmt.Sprintf("file %q size mismatch: got %d, want %d", entry.Path, fi.Size(), entry.Size))
+		}
+		gotSHA, err := sha256File(filePath)
+		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("hash file %q: %v", entry.Path, err))
 			continue
 		}
-		gotFileHash := hex.EncodeToString(fh.Sum(nil))
-		if gotFileHash != entry.SHA256 {
+		if hex.EncodeToString(gotSHA[:]) != entry.SHA256 {
 			res.Errors = append(res.Errors, fmt.Sprintf("file %q sha256 mismatch", entry.Path))
 		}
+		refs = append(refs, localFileRef{
+			name: entry.Path,
+			path: filePath,
+			size: uint64(fi.Size()),
+		})
 		res.CheckedFiles++
 		expectedOffset += entry.Size
 	}
 
-	headerBytes, headerHash, err := encodeCanonicalHeader(m.ChunkSize, m.Routing, m.Files)
-	if err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("encode canonical header: %v", err))
+	if len(refs) == 0 {
+		res.Errors = append(res.Errors, "no readable files in bag")
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
-	headerHashHex := hex.EncodeToString(headerHash[:])
-	if int64(len(headerBytes)) != m.HeaderSize {
-		res.Errors = append(res.Errors, fmt.Sprintf("header size mismatch: got %d, want %d", len(headerBytes), m.HeaderSize))
-	}
-	if headerHashHex != m.HeaderHash {
-		res.Errors = append(res.Errors, fmt.Sprintf("header hash mismatch: got %s, want %s", headerHashHex, m.HeaderHash))
+
+	memDB := newMemBagStorage(ti.PieceSize)
+	rebuilt, err := storage.CreateTorrentWithInitialHeader(
+		context.Background(),
+		filesRoot,
+		ti.Description.Value,
+		&storage.TorrentHeader{DirNameSize: 0, DirName: []byte{}},
+		memDB,
+		nil,
+		refs,
+		nil,
+		false,
+	)
+	if err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("rebuild ton storage torrent: %v", err))
+		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
 
-	computedBagID := computeBagID(
-		m.ChunkSize,
-		archiveInfo.Size(),
-		int64(len(computedChunks)),
-		computedRoot,
-		int64(len(headerBytes)),
-		headerHash,
-		m.Description,
-	)
-	res.ComputedBagID = hex.EncodeToString(computedBagID[:])
-	if res.ComputedBagID != m.BagID {
+	res.ComputedBagID = hex.EncodeToString(rebuilt.BagID)
+	if !strings.EqualFold(res.ComputedBagID, m.BagID) {
 		res.Errors = append(res.Errors, fmt.Sprintf("bag_id mismatch: got %s, want %s", res.ComputedBagID, m.BagID))
+	}
+	if !bytes.Equal(rebuilt.Info.RootHash, ti.RootHash) {
+		res.Errors = append(res.Errors, fmt.Sprintf("merkle root mismatch: got %x, want %x", rebuilt.Info.RootHash, ti.RootHash))
+	}
+
+	// Verify every piece against the TON Storage Merkle root using real TON cell Merkle proofs.
+	piecesNum := rebuilt.Info.PiecesNum()
+	streamPieces, err := readStreamPieces(headerRaw, filesRoot, m.Files, int64(ti.PieceSize))
+	if err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("read bag pieces: %v", err))
+	} else {
+		res.CheckedChunks = int64(len(streamPieces))
+		if int64(len(streamPieces)) != m.ChunkCount {
+			res.Errors = append(res.Errors, fmt.Sprintf("chunk count mismatch: got %d, want %d", len(streamPieces), m.ChunkCount))
+		}
+		if len(streamPieces) != len(m.ChunkHashes) {
+			res.Errors = append(res.Errors, fmt.Sprintf("chunk hash list mismatch: got %d, want %d", len(streamPieces), len(m.ChunkHashes)))
+		}
+		for i, pieceData := range streamPieces {
+			gotHash := HashPiece(pieceData)
+			if i < len(m.ChunkHashes) && hex.EncodeToString(gotHash[:]) != m.ChunkHashes[i] {
+				res.Errors = append(res.Errors, fmt.Sprintf("chunk %d hash mismatch", i))
+			}
+			if uint32(i) < piecesNum {
+				pInfo, pErr := memDB.GetPiece(rebuilt.BagID, uint32(i))
+				if pErr != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("missing merkle proof for piece %d: %v", i, pErr))
+					continue
+				}
+				proofCell, cErr := cell.FromBOC(pInfo.Proof)
+				if cErr != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("parse merkle proof for piece %d: %v", i, cErr))
+					continue
+				}
+				if vErr := VerifyTONMerkleProof(ti.RootHash, proofCell, uint32(i), piecesNum, pieceData); vErr != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("piece %d proof failed: %v", i, vErr))
+				}
+			}
+		}
 	}
 
 	res.Valid = len(res.Errors) == 0
@@ -402,29 +577,56 @@ func Verify(bagDir string) (*VerifyResult, error) {
 	return res, nil
 }
 
+// ReadBundleBytes returns the exact TON Storage byte stream (header || files) for gateway upload or hashing.
+func ReadBundleBytes(bagDir string) ([]byte, error) {
+	m, resolvedDir, err := LoadManifest(bagDir)
+	if err != nil {
+		return nil, err
+	}
+	headerRaw, err := os.ReadFile(filepath.Join(resolvedDir, TorrentHeaderFileName))
+	if err != nil {
+		return nil, fmt.Errorf("read torrent header: %w", err)
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(headerRaw) + int(m.DataSize))
+	buf.Write(headerRaw)
+
+	filesRoot := filepath.Join(resolvedDir, FilesDirName)
+	for _, entry := range m.Files {
+		filePath, err := safeJoin(filesRoot, entry.Path)
+		if err != nil {
+			return nil, err
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil, err
+		}
+		_, copyErr := io.Copy(&buf, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	return buf.Bytes(), nil
+}
+
 func ExtractFile(bagDir, relPath string) ([]byte, error) {
 	m, resolvedDir, err := LoadManifest(bagDir)
 	if err != nil {
 		return nil, err
 	}
 	target := strings.TrimPrefix(filepath.ToSlash(relPath), "/")
-	for _, entry := range m.Files {
-		if entry.Path != target {
-			continue
-		}
-		f, err := os.Open(filepath.Join(resolvedDir, ArchiveFileName))
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-
-		data := make([]byte, entry.Size)
-		if _, err := io.ReadFull(io.NewSectionReader(f, entry.Offset, entry.Size), data); err != nil {
-			return nil, err
-		}
-		return data, nil
+	if _, ok := FindFileEntry(m, target); !ok {
+		return nil, fmt.Errorf("file %q not found in bag", relPath)
 	}
-	return nil, fmt.Errorf("file %q not found in bag", relPath)
+	filePath, err := safeJoin(filepath.Join(resolvedDir, FilesDirName), target)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filePath)
 }
 
 func FindFileEntry(m *Manifest, relPath string) (*FileEntry, bool) {
@@ -446,6 +648,138 @@ func IsValidBagID(id string) bool {
 	}
 	_, err := hex.DecodeString(id)
 	return err == nil
+}
+
+func copyAndHashFile(srcPath, dstPath string, captureBytes bool) (int64, [32]byte, []byte, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return 0, [32]byte{}, nil, err
+	}
+	defer src.Close()
+
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		return 0, [32]byte{}, nil, err
+	}
+
+	h := sha256.New()
+	var captured bytes.Buffer
+	writers := []io.Writer{dst, h}
+	if captureBytes {
+		writers = append(writers, &captured)
+	}
+
+	written, copyErr := io.Copy(io.MultiWriter(writers...), src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return 0, [32]byte{}, nil, copyErr
+	}
+	if closeErr != nil {
+		return 0, [32]byte{}, nil, closeErr
+	}
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return written, sum, captured.Bytes(), nil
+}
+
+func sha256File(path string) ([32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, err
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, nil
+}
+
+func hashStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, pieceSize int64) ([][32]byte, error) {
+	pieces, err := readStreamPieces(headerBytes, filesRoot, files, pieceSize)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][32]byte, len(pieces))
+	for i, p := range pieces {
+		out[i] = HashPiece(p)
+	}
+	return out, nil
+}
+
+func readStreamPieces(headerBytes []byte, filesRoot string, files []FileEntry, pieceSize int64) ([][]byte, error) {
+	if pieceSize <= 0 {
+		return nil, errors.New("piece size must be positive")
+	}
+
+	var pieces [][]byte
+	cur := make([]byte, 0, pieceSize)
+
+	feed := func(r io.Reader) error {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				data := buf[:n]
+				for len(data) > 0 {
+					need := int(pieceSize) - len(cur)
+					take := len(data)
+					if take > need {
+						take = need
+					}
+					cur = append(cur, data[:take]...)
+					data = data[take:]
+					if int64(len(cur)) == pieceSize {
+						pieces = append(pieces, cur)
+						cur = make([]byte, 0, pieceSize)
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := feed(bytes.NewReader(headerBytes)); err != nil {
+		return nil, err
+	}
+	for _, entry := range files {
+		filePath, err := safeJoin(filesRoot, entry.Path)
+		if err != nil {
+			return nil, err
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil, err
+		}
+		feedErr := feed(f)
+		closeErr := f.Close()
+		if feedErr != nil {
+			return nil, feedErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	if len(cur) > 0 {
+		pieces = append(pieces, cur)
+	}
+	return pieces, nil
+}
+
+func safeJoin(root, rel string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root: %q", rel)
+	}
+	return filepath.Join(root, clean), nil
 }
 
 func collectFiles(srcAbs, outAbs string, includeDotfiles bool) ([]scannedFile, error) {
@@ -510,84 +844,6 @@ func collectFiles(srcAbs, outAbs string, includeDotfiles bool) ([]scannedFile, e
 		return files[i].relPath < files[j].relPath
 	})
 	return files, nil
-}
-
-func encodeCanonicalHeader(chunkSize int64, routing RoutingConfig, files []FileEntry) ([]byte, [32]byte, error) {
-	hdr := canonicalHeader{
-		Version:   FormatVersion,
-		ChunkSize: chunkSize,
-		Routing:   routing,
-		Files:     files,
-	}
-	raw, err := json.Marshal(hdr)
-	if err != nil {
-		return nil, [32]byte{}, fmt.Errorf("marshal canonical header: %w", err)
-	}
-	return raw, sha256.Sum256(raw), nil
-}
-
-// Deterministic torrent info preimage mirroring TON Storage metadata commitment.
-func computeBagID(chunkSize, totalSize, chunkCount int64, rootHash [32]byte, headerSize int64, headerHash [32]byte, description string) [32]byte {
-	var buf bytes.Buffer
-	buf.WriteString(FormatVersion)
-
-	var u64 [8]byte
-	binary.BigEndian.PutUint64(u64[:], uint64(chunkSize))
-	buf.Write(u64[:])
-	binary.BigEndian.PutUint64(u64[:], uint64(totalSize))
-	buf.Write(u64[:])
-	binary.BigEndian.PutUint64(u64[:], uint64(chunkCount))
-	buf.Write(u64[:])
-	buf.Write(rootHash[:])
-	binary.BigEndian.PutUint64(u64[:], uint64(headerSize))
-	buf.Write(u64[:])
-	buf.Write(headerHash[:])
-
-	var u32 [4]byte
-	binary.BigEndian.PutUint32(u32[:], uint32(len(description)))
-	buf.Write(u32[:])
-	buf.WriteString(description)
-
-	return sha256.Sum256(buf.Bytes())
-}
-
-type chunkHasher struct {
-	chunkSize int64
-	buf       []byte
-	hashes    [][32]byte
-}
-
-func newChunkHasher(chunkSize int64) *chunkHasher {
-	return &chunkHasher{
-		chunkSize: chunkSize,
-		buf:       make([]byte, 0, chunkSize),
-	}
-}
-
-func (c *chunkHasher) Write(p []byte) (int, error) {
-	total := len(p)
-	for len(p) > 0 {
-		need := int(c.chunkSize) - len(c.buf)
-		take := len(p)
-		if take > need {
-			take = need
-		}
-		c.buf = append(c.buf, p[:take]...)
-		p = p[take:]
-		if int64(len(c.buf)) == c.chunkSize {
-			c.hashes = append(c.hashes, HashChunk(c.buf))
-			c.buf = c.buf[:0]
-		}
-	}
-	return total, nil
-}
-
-func (c *chunkHasher) Finalize() [][32]byte {
-	if len(c.buf) > 0 {
-		c.hashes = append(c.hashes, HashChunk(c.buf))
-		c.buf = c.buf[:0]
-	}
-	return c.hashes
 }
 
 func parseRedirects(raw []byte) []RedirectRule {

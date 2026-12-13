@@ -11,22 +11,33 @@ import (
 	"time"
 )
 
-const StateVersion = "ton-pages-state-v1"
+const (
+	StateVersion = "ton-pages-state-v1"
+
+	ModeTONProvider  = "ton-storage-provider"
+	ModeHTTPGateway  = "http-gateway"
+)
 
 type ProviderLease struct {
-	ProviderURL     string `json:"provider_url"`
-	ProviderID      string `json:"provider_id"`
-	ContractAddress string `json:"contract_address,omitempty"`
-	Status          string `json:"status"`
-	PriceNanoton    uint64 `json:"price_nanoton"`
-	ProofHash       string `json:"proof_hash,omitempty"`
-	PinnedAt        int64  `json:"pinned_at"`
-	ExpiresAt       int64  `json:"expires_at"`
+	Mode                string `json:"mode,omitempty"`
+	ProviderURL         string `json:"provider_url"`
+	ProviderID          string `json:"provider_id"`
+	ContractAddress     string `json:"contract_address,omitempty"`
+	OwnerAddress        string `json:"owner_address,omitempty"`
+	Status              string `json:"status"`
+	PriceNanoton        uint64 `json:"price_nanoton"`
+	RatePerMBDayNanoton uint64 `json:"rate_per_mb_day_nanoton,omitempty"`
+	MaxSpan             uint32 `json:"max_span,omitempty"`
+	ProofHash           string `json:"proof_hash,omitempty"`
+	PinnedAt            int64  `json:"pinned_at"`
+	ExpiresAt           int64  `json:"expires_at"`
 }
 
 type BagState struct {
 	BagID      string          `json:"bag_id"`
 	Domain     string          `json:"domain,omitempty"`
+	RootHash   string          `json:"root_hash,omitempty"`
+	PieceSize  int64           `json:"piece_size,omitempty"`
 	TotalSize  int64           `json:"total_size"`
 	ChunkCount int64           `json:"chunk_count"`
 	UpdatedAt  int64           `json:"updated_at"`
@@ -102,6 +113,10 @@ func SaveState(path string, st *State) error {
 }
 
 func (s *State) UpsertBag(bagID, domain string, totalSize, chunkCount int64, leases []ProviderLease, now int64) {
+	s.UpsertBagMeta(bagID, domain, "", 0, totalSize, chunkCount, leases, now)
+}
+
+func (s *State) UpsertBagMeta(bagID, domain, rootHash string, pieceSize, totalSize, chunkCount int64, leases []ProviderLease, now int64) {
 	if s.Bags == nil {
 		s.Bags = make(map[string]BagState)
 	}
@@ -128,6 +143,12 @@ func (s *State) UpsertBag(bagID, domain string, totalSize, chunkCount int64, lea
 	if domain == "" {
 		domain = existing.Domain
 	}
+	if rootHash == "" {
+		rootHash = existing.RootHash
+	}
+	if pieceSize == 0 {
+		pieceSize = existing.PieceSize
+	}
 	if totalSize == 0 {
 		totalSize = existing.TotalSize
 	}
@@ -138,6 +159,8 @@ func (s *State) UpsertBag(bagID, domain string, totalSize, chunkCount int64, lea
 	s.Bags[key] = BagState{
 		BagID:      key,
 		Domain:     domain,
+		RootHash:   rootHash,
+		PieceSize:  pieceSize,
 		TotalSize:  totalSize,
 		ChunkCount: chunkCount,
 		UpdatedAt:  now,

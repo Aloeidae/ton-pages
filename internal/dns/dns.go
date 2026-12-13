@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	tonaddress "github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 const (
@@ -43,6 +46,7 @@ type UpdateOptions struct {
 	QueryID           uint64
 	IncludeTonConnect bool
 	Rollback          bool
+	OnChain           *ResolvedDomain
 	Now               func() time.Time
 }
 
@@ -69,9 +73,10 @@ type RegistryMessage struct {
 }
 
 type TonConnectMessage struct {
-	Address string `json:"address"`
-	Amount  string `json:"amount"`
-	Payload string `json:"payload"`
+	Address   string `json:"address"`
+	Amount    string `json:"amount"`
+	Payload   string `json:"payload"`
+	StateInit string `json:"stateInit,omitempty"`
 }
 
 type TonConnectPayload struct {
@@ -81,18 +86,20 @@ type TonConnectPayload struct {
 }
 
 type UpdatePlan struct {
-	Domain          string             `json:"domain"`
-	DomainHash      string             `json:"domain_hash"`
-	BagID           string             `json:"bag_id"`
-	SiteADNL        string             `json:"site_adnl,omitempty"`
-	WalletVersion   string             `json:"wallet_version"`
-	DNSAddress      string             `json:"dns_address"`
-	AmountNanoton   uint64             `json:"amount_nanoton"`
-	StorageRecord   RecordPayload      `json:"storage_record"`
-	SiteRecord      *RecordPayload     `json:"site_record,omitempty"`
-	RegistryMessage RegistryMessage    `json:"registry_message"`
-	PrimaryLink     string             `json:"primary_link"`
-	TonConnect      *TonConnectPayload `json:"tonconnect,omitempty"`
+	Domain            string             `json:"domain"`
+	DomainHash        string             `json:"domain_hash"`
+	BagID             string             `json:"bag_id"`
+	SiteADNL          string             `json:"site_adnl,omitempty"`
+	WalletVersion     string             `json:"wallet_version"`
+	DNSAddress        string             `json:"dns_address"`
+	AmountNanoton     uint64             `json:"amount_nanoton"`
+	StorageRecord     RecordPayload      `json:"storage_record"`
+	SiteStorageRecord *RecordPayload     `json:"site_storage_record,omitempty"`
+	SiteRecord        *RecordPayload     `json:"site_record,omitempty"`
+	RegistryMessage   RegistryMessage    `json:"registry_message"`
+	PrimaryLink       string             `json:"primary_link"`
+	OnChain           *ResolvedDomain    `json:"on_chain,omitempty"`
+	TonConnect        *TonConnectPayload `json:"tonconnect,omitempty"`
 }
 
 func NormalizeDomain(raw string) (string, error) {
@@ -178,45 +185,30 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	if amount == 0 {
 		amount = DefaultDNSAmountNanoton
 	}
-	dnsTarget := strings.TrimSpace(opts.DNSAddress)
-	if dnsTarget == "" {
-		dnsTarget = domain
-	}
-	registryTarget := strings.TrimSpace(opts.RegistryAddress)
-	if registryTarget == "" {
-		registryTarget = "pages-registry." + domain
-	}
+	dnsTarget := normalizeTargetAddress(opts.DNSAddress, domain)
+	registryTarget := normalizeTargetAddress(opts.RegistryAddress, "pages-registry."+domain)
 
 	storageKey := CategoryKey("storage")
-	storageValCell, err := NewCellBuilder().
-		StoreUint(uint64(TagDNSStorageAddr), 16).
-		StoreBytes(bagBytes).
+	storageValCell := cell.BeginCell().
+		MustStoreUInt(uint64(TagDNSStorageAddr), 16).
+		MustStoreSlice(bagBytes, 256).
 		EndCell()
-	if err != nil {
-		return nil, fmt.Errorf("build storage record value cell: %w", err)
-	}
-	storageBOC, err := buildChangeDNSRecordBOC(opts.QueryID, storageKey, storageValCell)
-	if err != nil {
-		return nil, err
-	}
-
+	storageBOC := buildChangeDNSRecordBOC(opts.QueryID, storageKey, storageValCell)
 	storageRec := makeRecordPayload("storage", storageKey, bagHex, storageBOC, dnsTarget, amount)
+
+	// TEP-81 "site" record pointing to a TON Storage BagID (0x7473), read by Tonutils-Proxy and Tonnet-Browser.
+	siteKey := CategoryKey("site")
+	siteStorageBOC := buildChangeDNSRecordBOC(opts.QueryID, siteKey, storageValCell)
+	siteStorageRec := makeRecordPayload("site", siteKey, bagHex, siteStorageBOC, dnsTarget, amount)
 
 	var siteRec *RecordPayload
 	if siteHex != "" {
-		siteKey := CategoryKey("site")
-		siteValCell, err := NewCellBuilder().
-			StoreUint(uint64(TagDNSADNLAddr), 16).
-			StoreBytes(siteBytes).
-			StoreUint(0, 8).
+		siteValCell := cell.BeginCell().
+			MustStoreUInt(uint64(TagDNSADNLAddr), 16).
+			MustStoreSlice(siteBytes, 256).
+			MustStoreUInt(0, 8).
 			EndCell()
-		if err != nil {
-			return nil, fmt.Errorf("build site record value cell: %w", err)
-		}
-		siteBOC, err := buildChangeDNSRecordBOC(opts.QueryID, siteKey, siteValCell)
-		if err != nil {
-			return nil, err
-		}
+		siteBOC := buildChangeDNSRecordBOC(opts.QueryID, siteKey, siteValCell)
 		rec := makeRecordPayload("site", siteKey, siteHex, siteBOC, dnsTarget, amount)
 		siteRec = &rec
 	}
@@ -228,19 +220,13 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 		regOp = OpRegistryRollbackRelease
 		regOpName = "RollbackRelease"
 	}
-	regCell, err := NewCellBuilder().
-		StoreUint(uint64(regOp), 32).
-		StoreUint(opts.QueryID, 64).
-		StoreBytes(domHash[:]).
-		StoreBytes(bagBytes).
+	regCell := cell.BeginCell().
+		MustStoreUInt(uint64(regOp), 32).
+		MustStoreUInt(opts.QueryID, 64).
+		MustStoreSlice(domHash[:], 256).
+		MustStoreSlice(bagBytes, 256).
 		EndCell()
-	if err != nil {
-		return nil, fmt.Errorf("build registry message cell: %w", err)
-	}
-	regBOC, err := SerializeBOC(regCell)
-	if err != nil {
-		return nil, fmt.Errorf("serialize registry message boc: %w", err)
-	}
+	regBOC := regCell.ToBOC()
 	regB64 := base64.StdEncoding.EncodeToString(regBOC)
 	regB64URL := base64.RawURLEncoding.EncodeToString(regBOC)
 	regMsg := RegistryMessage{
@@ -255,17 +241,19 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	}
 
 	plan := &UpdatePlan{
-		Domain:          domain,
-		DomainHash:      hex.EncodeToString(domHash[:]),
-		BagID:           bagHex,
-		SiteADNL:        siteHex,
-		WalletVersion:   walletVer,
-		DNSAddress:      dnsTarget,
-		AmountNanoton:   amount,
-		StorageRecord:   storageRec,
-		SiteRecord:      siteRec,
-		RegistryMessage: regMsg,
-		PrimaryLink:     storageRec.TonTransferLink,
+		Domain:            domain,
+		DomainHash:        hex.EncodeToString(domHash[:]),
+		BagID:             bagHex,
+		SiteADNL:          siteHex,
+		WalletVersion:     walletVer,
+		DNSAddress:        dnsTarget,
+		AmountNanoton:     amount,
+		StorageRecord:     storageRec,
+		SiteStorageRecord: &siteStorageRec,
+		SiteRecord:        siteRec,
+		RegistryMessage:   regMsg,
+		PrimaryLink:       storageRec.TonTransferLink,
+		OnChain:           opts.OnChain,
 	}
 
 	if opts.IncludeTonConnect {
@@ -331,22 +319,26 @@ func SendWebhook(ctx context.Context, webhookURL string, plan *UpdatePlan) error
 	return nil
 }
 
-func buildChangeDNSRecordBOC(queryID uint64, key [32]byte, valueCell *Cell) ([]byte, error) {
-	msgCell, err := NewCellBuilder().
-		StoreUint(uint64(OpChangeDNSRecord), 32).
-		StoreUint(queryID, 64).
-		StoreBytes(key[:]).
-		StoreBit(true).
-		StoreRef(valueCell).
+// Matches TON DNS NFT Item contract and tonutils-go/ton/dns BuildSetSiteRecordPayload.
+func buildChangeDNSRecordBOC(queryID uint64, key [32]byte, valueCell *cell.Cell) []byte {
+	msgCell := cell.BeginCell().
+		MustStoreUInt(uint64(OpChangeDNSRecord), 32).
+		MustStoreUInt(queryID, 64).
+		MustStoreSlice(key[:], 256).
+		MustStoreRef(valueCell).
 		EndCell()
-	if err != nil {
-		return nil, fmt.Errorf("build change_dns_record cell: %w", err)
+	return msgCell.ToBOC()
+}
+
+func normalizeTargetAddress(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
 	}
-	boc, err := SerializeBOC(msgCell)
-	if err != nil {
-		return nil, fmt.Errorf("serialize change_dns_record boc: %w", err)
+	if addr, err := tonaddress.ParseAddr(trimmed); err == nil {
+		return addr.String()
 	}
-	return boc, nil
+	return trimmed
 }
 
 func makeRecordPayload(category string, key [32]byte, valHex string, boc []byte, target string, amount uint64) RecordPayload {

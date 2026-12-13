@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -8,6 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	tonaddress "github.com/xssnick/tonutils-go/address"
+	tondns "github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func TestCategoryKeyHashes(t *testing.T) {
@@ -52,18 +57,21 @@ func TestNormalizeDomain(t *testing.T) {
 	}
 }
 
-func TestBuildUpdatePlanBOCAndLinks(t *testing.T) {
+func TestBuildUpdatePlanBOCParityWithTonutilsGo(t *testing.T) {
 	bagID := strings.Repeat("ab", 32)
 	siteADNL := strings.Repeat("cd", 32)
+	dnsAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+	regAddr := "EQA0i8-CdGnF_DhUHHf92R1ONH6sIA9vLZ_WLcCIhfBBXwtG"
 
 	plan, err := BuildUpdatePlan(UpdateOptions{
 		Domain:            "MyApp.ton",
 		BagID:             bagID,
 		SiteADNL:          siteADNL,
-		DNSAddress:        "EQDnsItemAddress123",
-		RegistryAddress:   "EQRegistryAddress456",
+		DNSAddress:        dnsAddr,
+		RegistryAddress:   regAddr,
 		WalletVersion:     "v5r1",
 		AmountNanoton:     75_000_000,
+		QueryID:           777,
 		IncludeTonConnect: true,
 	})
 	if err != nil {
@@ -79,26 +87,74 @@ func TestBuildUpdatePlanBOCAndLinks(t *testing.T) {
 	if plan.SiteRecord == nil || plan.SiteRecord.CategoryKeyHex != SiteCategoryHex() {
 		t.Fatalf("expected site record with site category key")
 	}
+	if plan.SiteStorageRecord == nil || plan.SiteStorageRecord.CategoryKeyHex != SiteCategoryHex() {
+		t.Fatalf("expected site_storage_record with site category key")
+	}
 
 	for name, hexStr := range map[string]string{
-		"storage":  plan.StorageRecord.BOCHex,
-		"site":     plan.SiteRecord.BOCHex,
-		"registry": plan.RegistryMessage.BOCHex,
+		"storage":      plan.StorageRecord.BOCHex,
+		"site":         plan.SiteRecord.BOCHex,
+		"site_storage": plan.SiteStorageRecord.BOCHex,
+		"registry":     plan.RegistryMessage.BOCHex,
 	} {
 		raw, err := hex.DecodeString(hexStr)
 		if err != nil {
 			t.Fatalf("%s decode boc hex: %v", name, err)
 		}
 		if !VerifyBOCCRC32C(raw) {
-			t.Fatalf("%s boc failed magic/crc32c check", name)
+			t.Fatalf("%s boc failed magic/crc32c/cell check", name)
 		}
+	}
+
+	// Verify exact TEP-81 cell hash parity with tonutils-go/ton/dns.
+	bagBytes, _ := hex.DecodeString(bagID)
+	adnlBytes, _ := hex.DecodeString(siteADNL)
+	siteKey := sha256.Sum256([]byte("site"))
+
+	wantSiteStorageCell := cell.BeginCell().
+		MustStoreUInt(0x4eb1f0f9, 32).
+		MustStoreUInt(777, 64).
+		MustStoreSlice(siteKey[:], 256).
+		MustStoreRef(cell.BeginCell().
+			MustStoreUInt(0x7473, 16).
+			MustStoreSlice(bagBytes, 256).
+			EndCell()).
+		EndCell()
+
+	gotSiteStorageRaw, _ := hex.DecodeString(plan.SiteStorageRecord.BOCHex)
+	gotSiteStorageCell, err := ParseBOC(gotSiteStorageRaw)
+	if err != nil {
+		t.Fatalf("parse site storage boc: %v", err)
+	}
+	if !bytes.Equal(gotSiteStorageCell.Hash(), wantSiteStorageCell.Hash()) {
+		t.Fatalf("site storage cell hash mismatch: got %x, want %x", gotSiteStorageCell.Hash(), wantSiteStorageCell.Hash())
+	}
+
+	wantSiteADNLCell := cell.BeginCell().
+		MustStoreUInt(0x4eb1f0f9, 32).
+		MustStoreUInt(777, 64).
+		MustStoreSlice(siteKey[:], 256).
+		MustStoreRef(cell.BeginCell().
+			MustStoreUInt(0xad01, 16).
+			MustStoreSlice(adnlBytes, 256).
+			MustStoreUInt(0, 8).
+			EndCell()).
+		EndCell()
+
+	gotSiteADNLRaw, _ := hex.DecodeString(plan.SiteRecord.BOCHex)
+	gotSiteADNLCell, err := ParseBOC(gotSiteADNLRaw)
+	if err != nil {
+		t.Fatalf("parse site adnl boc: %v", err)
+	}
+	if !bytes.Equal(gotSiteADNLCell.Hash(), wantSiteADNLCell.Hash()) {
+		t.Fatalf("site adnl cell hash mismatch: got %x, want %x", gotSiteADNLCell.Hash(), wantSiteADNLCell.Hash())
 	}
 
 	parsed, err := url.Parse(plan.PrimaryLink)
 	if err != nil {
 		t.Fatalf("parse primary link: %v", err)
 	}
-	if parsed.Scheme != "ton" || parsed.Host != "transfer" || parsed.Path != "/EQDnsItemAddress123" {
+	if parsed.Scheme != "ton" || parsed.Host != "transfer" || parsed.Path != "/"+dnsAddr {
 		t.Fatalf("unexpected ton transfer link: %s", plan.PrimaryLink)
 	}
 	if parsed.Query().Get("amount") != "75000000" {
@@ -115,8 +171,76 @@ func TestBuildUpdatePlanBOCAndLinks(t *testing.T) {
 	if plan.TonConnect == nil || len(plan.TonConnect.Messages) != 3 {
 		t.Fatalf("expected 3 tonconnect messages (storage, site, registry), got %+v", plan.TonConnect)
 	}
-	if !strings.HasPrefix(plan.TonConnect.UniversalLink, "https://app.tonkeeper.com/transfer/EQDnsItemAddress123?") {
+	if !strings.HasPrefix(plan.TonConnect.UniversalLink, "https://app.tonkeeper.com/transfer/"+dnsAddr+"?") {
 		t.Fatalf("unexpected universal link: %s", plan.TonConnect.UniversalLink)
+	}
+}
+
+func TestParseDomainRecordsAndLiteserverSpec(t *testing.T) {
+	bagBytes, _ := hex.DecodeString(strings.Repeat("12", 32))
+	adnlBytes, _ := hex.DecodeString(strings.Repeat("34", 32))
+	walletAddr := tonaddress.MustParseAddr("EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N")
+
+	records := cell.NewDict(256)
+	siteKey := sha256.Sum256([]byte("site"))
+	storageKey := sha256.Sum256([]byte("storage"))
+	walletKey := sha256.Sum256([]byte("wallet"))
+
+	_ = records.Set(
+		cell.BeginCell().MustStoreSlice(siteKey[:], 256).EndCell(),
+		cell.BeginCell().MustStoreRef(
+			cell.BeginCell().MustStoreUInt(uint64(TagDNSADNLAddr), 16).MustStoreSlice(adnlBytes, 256).MustStoreUInt(0, 8).EndCell(),
+		).EndCell(),
+	)
+	_ = records.Set(
+		cell.BeginCell().MustStoreSlice(storageKey[:], 256).EndCell(),
+		cell.BeginCell().MustStoreRef(
+			cell.BeginCell().MustStoreUInt(uint64(TagDNSStorageAddr), 16).MustStoreSlice(bagBytes, 256).EndCell(),
+		).EndCell(),
+	)
+	_ = records.Set(
+		cell.BeginCell().MustStoreSlice(walletKey[:], 256).EndCell(),
+		cell.BeginCell().MustStoreRef(
+			cell.BeginCell().MustStoreUInt(0x9fd3, 16).MustStoreAddr(walletAddr).EndCell(),
+		).EndCell(),
+	)
+
+	resolved := ParseDomainRecords("myapp.ton", &tondns.Domain{Records: records})
+	if resolved.SiteRecordType != "adnl" || resolved.SiteADNL != strings.Repeat("34", 32) {
+		t.Fatalf("unexpected site record: %+v", resolved)
+	}
+	if resolved.StorageBagID != strings.Repeat("12", 32) || resolved.EffectiveBagID() != strings.Repeat("12", 32) {
+		t.Fatalf("unexpected storage record: %+v", resolved)
+	}
+	if resolved.WalletAddress != walletAddr.String() {
+		t.Fatalf("unexpected wallet address: %s", resolved.WalletAddress)
+	}
+
+	// Test site record pointing directly to TON Storage BagID (0x7473).
+	storageSiteDict := cell.NewDict(256)
+	_ = storageSiteDict.Set(
+		cell.BeginCell().MustStoreSlice(siteKey[:], 256).EndCell(),
+		cell.BeginCell().MustStoreRef(
+			cell.BeginCell().MustStoreUInt(uint64(TagDNSStorageAddr), 16).MustStoreSlice(bagBytes, 256).EndCell(),
+		).EndCell(),
+	)
+	resStorageSite := ParseDomainRecords("static.ton", &tondns.Domain{Records: storageSiteDict})
+	if resStorageSite.SiteRecordType != "storage" || resStorageSite.SiteBagID != strings.Repeat("12", 32) || resStorageSite.EffectiveBagID() != strings.Repeat("12", 32) {
+		t.Fatalf("unexpected storage site record: %+v", resStorageSite)
+	}
+
+	addr, key, err := ParseLiteserverSpec("1.2.3.4:12345:abcDEF==")
+	if err != nil || addr != "1.2.3.4:12345" || key != "abcDEF==" {
+		t.Fatalf("unexpected liteserver parse: addr=%q key=%q err=%v", addr, key, err)
+	}
+	if _, _, err := ParseLiteserverSpec("bad-spec"); err == nil {
+		t.Fatalf("expected invalid liteserver error")
+	}
+	if _, err := ValidateTONAddress(walletAddr.String()); err != nil {
+		t.Fatalf("ValidateTONAddress valid addr failed: %v", err)
+	}
+	if _, err := ValidateTONAddress("not-a-ton-address"); err == nil {
+		t.Fatalf("expected ValidateTONAddress error")
 	}
 }
 

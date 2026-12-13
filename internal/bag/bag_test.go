@@ -2,10 +2,13 @@ package bag
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/xssnick/tonutils-go/tlb"
 )
 
 func writeSiteFile(t *testing.T, root, rel string, content []byte) {
@@ -19,45 +22,45 @@ func writeSiteFile(t *testing.T, root, rel string, content []byte) {
 	}
 }
 
-func TestMerkleTreeProofVerification(t *testing.T) {
+func TestTONMerkleTreeProofVerification(t *testing.T) {
 	counts := []int{1, 2, 3, 4, 5, 7, 8, 13}
 	for _, n := range counts {
 		chunks := make([][]byte, n)
 		leaves := make([][32]byte, n)
 		for i := 0; i < n; i++ {
 			chunks[i] = bytes.Repeat([]byte{byte(i + 1)}, 64+i)
-			leaves[i] = HashChunk(chunks[i])
+			leaves[i] = HashPiece(chunks[i])
 		}
 
-		tree := BuildMerkleTree(leaves)
-		root := tree.Root()
+		rootCell, err := BuildTONMerkleTree(leaves)
+		if err != nil {
+			t.Fatalf("count=%d build merkle tree: %v", n, err)
+		}
+		rootHash := rootCell.Hash()
 
 		for i := 0; i < n; i++ {
-			proof, err := tree.Proof(int64(i))
+			proofCell, err := CreateTONMerkleProof(rootCell, uint32(i), uint32(n))
 			if err != nil {
-				t.Fatalf("count=%d index=%d proof: %v", n, i, err)
+				t.Fatalf("count=%d index=%d create proof: %v", n, i, err)
 			}
-			if !VerifyProof(root, proof) {
-				t.Fatalf("count=%d index=%d proof failed verification", n, i)
-			}
-			if !VerifyChunkData(root, int64(i), chunks[i], proof.Steps) {
-				t.Fatalf("count=%d index=%d chunk data verification failed", n, i)
+			if err := VerifyTONMerkleProof(rootHash, proofCell, uint32(i), uint32(n), chunks[i]); err != nil {
+				t.Fatalf("count=%d index=%d verify proof failed: %v", n, i, err)
 			}
 
 			tampered := append([]byte(nil), chunks[i]...)
 			tampered[0] ^= 0xff
-			if VerifyChunkData(root, int64(i), tampered, proof.Steps) {
+			if err := VerifyTONMerkleProof(rootHash, proofCell, uint32(i), uint32(n), tampered); err == nil {
 				t.Fatalf("count=%d index=%d accepted tampered chunk", n, i)
 			}
 		}
 
-		if _, err := tree.Proof(int64(n)); err == nil {
+		if _, err := CreateTONMerkleProof(rootCell, uint32(n), uint32(n)); err == nil {
 			t.Fatalf("count=%d expected out-of-range error", n)
 		}
 	}
 }
 
-func TestPackDeterministicBagIDAndManifest(t *testing.T) {
+func TestPackDeterministicTONStorageBagIDAndManifest(t *testing.T) {
 	src1 := t.TempDir()
 	src2 := t.TempDir()
 	out1 := filepath.Join(t.TempDir(), "bag1")
@@ -73,25 +76,30 @@ func TestPackDeterministicBagIDAndManifest(t *testing.T) {
 	}
 
 	m1, err := Pack(PackOptions{
-		SourceDir: src1,
-		OutDir:    out1,
-		ChunkSize: 1024,
-		SPA:       true,
+		SourceDir:   src1,
+		OutDir:      out1,
+		ChunkSize:   1024,
+		SPA:         true,
+		Description: "myapp.ton release",
 	})
 	if err != nil {
 		t.Fatalf("pack 1: %v", err)
 	}
 
 	m2, err := Pack(PackOptions{
-		SourceDir: src2,
-		OutDir:    out2,
-		ChunkSize: 1024,
-		SPA:       true,
+		SourceDir:   src2,
+		OutDir:      out2,
+		ChunkSize:   1024,
+		SPA:         true,
+		Description: "myapp.ton release",
 	})
 	if err != nil {
 		t.Fatalf("pack 2: %v", err)
 	}
 
+	if m1.Version != FormatVersion {
+		t.Fatalf("unexpected format version: %q", m1.Version)
+	}
 	if !IsValidBagID(m1.BagID) {
 		t.Fatalf("invalid bag id: %q", m1.BagID)
 	}
@@ -111,16 +119,36 @@ func TestPackDeterministicBagIDAndManifest(t *testing.T) {
 		t.Fatalf("expected SPA fallback index.html, got %+v", m1.Routing)
 	}
 
-	raw1, err := os.ReadFile(filepath.Join(out1, ManifestFileName))
+	ti, infoCell, err := LoadTorrentInfo(out1)
 	if err != nil {
-		t.Fatalf("read manifest 1: %v", err)
+		t.Fatalf("load torrent info: %v", err)
 	}
-	raw2, err := os.ReadFile(filepath.Join(out2, ManifestFileName))
+	if hex.EncodeToString(infoCell.Hash()) != m1.BagID {
+		t.Fatalf("bag id does not match TorrentInfo cell hash: %x != %s", infoCell.Hash(), m1.BagID)
+	}
+	reCell, err := tlb.ToCell(ti)
 	if err != nil {
-		t.Fatalf("read manifest 2: %v", err)
+		t.Fatalf("re-encode torrent info: %v", err)
 	}
-	if !bytes.Equal(raw1, raw2) {
-		t.Fatalf("manifests differ between repeated packs")
+	if hex.EncodeToString(reCell.Hash()) != m1.BagID {
+		t.Fatalf("re-encoded TorrentInfo hash mismatch")
+	}
+	if ti.Description.Value != "myapp.ton release" {
+		t.Fatalf("unexpected torrent description: %q", ti.Description.Value)
+	}
+
+	for _, name := range []string{ManifestFileName, TorrentInfoFileName, TorrentHeaderFileName} {
+		raw1, err := os.ReadFile(filepath.Join(out1, name))
+		if err != nil {
+			t.Fatalf("read %s 1: %v", name, err)
+		}
+		raw2, err := os.ReadFile(filepath.Join(out2, name))
+		if err != nil {
+			t.Fatalf("read %s 2: %v", name, err)
+		}
+		if !bytes.Equal(raw1, raw2) {
+			t.Fatalf("%s differs between repeated packs", name)
+		}
 	}
 
 	gotHTML, err := ExtractFile(out1, "index.html")
@@ -164,7 +192,7 @@ func TestPackRedirectsAndDotfileOption(t *testing.T) {
 	}
 }
 
-func TestVerifyDetectsBitRotAndManifestTampering(t *testing.T) {
+func TestVerifyDetectsBitRotAndMetadataTampering(t *testing.T) {
 	src := t.TempDir()
 	out := filepath.Join(t.TempDir(), "bag")
 
@@ -187,25 +215,42 @@ func TestVerifyDetectsBitRotAndManifestTampering(t *testing.T) {
 		t.Fatalf("unexpected verify counts: %+v", res)
 	}
 
-	archivePath := filepath.Join(out, ArchiveFileName)
-	origArchive, err := os.ReadFile(archivePath)
+	filePath := filepath.Join(out, FilesDirName, "app.js")
+	origFile, err := os.ReadFile(filePath)
 	if err != nil {
-		t.Fatalf("read archive: %v", err)
+		t.Fatalf("read packed file: %v", err)
 	}
-
-	corrupted := append([]byte(nil), origArchive...)
+	corrupted := append([]byte(nil), origFile...)
 	corrupted[len(corrupted)/2] ^= 0x01
-	if err := os.WriteFile(archivePath, corrupted, 0o644); err != nil {
-		t.Fatalf("write corrupted archive: %v", err)
+	if err := os.WriteFile(filePath, corrupted, 0o644); err != nil {
+		t.Fatalf("write corrupted file: %v", err)
 	}
 
 	badRes, err := Verify(out)
 	if err == nil || badRes.Valid {
-		t.Fatalf("expected bit-rot to fail verification, res=%+v", badRes)
+		t.Fatalf("expected file bit-rot to fail verification, res=%+v", badRes)
 	}
 
-	if err := os.WriteFile(archivePath, origArchive, 0o644); err != nil {
-		t.Fatalf("restore archive: %v", err)
+	if err := os.WriteFile(filePath, origFile, 0o644); err != nil {
+		t.Fatalf("restore file: %v", err)
+	}
+
+	headerPath := filepath.Join(out, TorrentHeaderFileName)
+	origHeader, err := os.ReadFile(headerPath)
+	if err != nil {
+		t.Fatalf("read header: %v", err)
+	}
+	corruptHeader := append([]byte(nil), origHeader...)
+	corruptHeader[len(corruptHeader)-1] ^= 0x01
+	if err := os.WriteFile(headerPath, corruptHeader, 0o644); err != nil {
+		t.Fatalf("write corrupt header: %v", err)
+	}
+	hdrRes, err := Verify(out)
+	if err == nil || hdrRes.Valid {
+		t.Fatalf("expected header tampering to fail verification, res=%+v", hdrRes)
+	}
+	if err := os.WriteFile(headerPath, origHeader, 0o644); err != nil {
+		t.Fatalf("restore header: %v", err)
 	}
 
 	manifestPath := filepath.Join(out, ManifestFileName)

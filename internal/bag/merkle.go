@@ -1,157 +1,151 @@
 package bag
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
-// Domain-separation prefixes prevent second-preimage ambiguity between leaves and inner nodes.
-const (
-	leafPrefix     byte = 0x00
-	internalPrefix byte = 0x01
-)
-
-type ProofStep struct {
-	Hash   [32]byte `json:"hash"`
-	IsLeft bool     `json:"is_left"`
+func HashPiece(data []byte) [32]byte {
+	return sha256.Sum256(data)
 }
 
-type MerkleProof struct {
-	ChunkIndex int64       `json:"chunk_index"`
-	LeafHash   [32]byte    `json:"leaf_hash"`
-	Steps      []ProofStep `json:"steps"`
+// BuildTONMerkleTree constructs the standard TON Storage binary cell Merkle tree.
+// Leaf cells hold 256-bit SHA-256 piece hashes padded with zero hashes to a power of two.
+func BuildTONMerkleTree(pieceHashes [][32]byte) (*cell.Cell, error) {
+	if len(pieceHashes) == 0 {
+		return nil, errors.New("empty merkle tree")
+	}
+
+	_, paddedLeaves, err := merkleTreeShape(len(pieceHashes))
+	if err != nil {
+		return nil, err
+	}
+
+	cells := make([]*cell.Cell, paddedLeaves)
+	for i := range cells {
+		var h [32]byte
+		if i < len(pieceHashes) {
+			h = pieceHashes[i]
+		}
+		cells[i] = cell.BeginCell().MustStoreSlice(h[:], 256).EndCell()
+	}
+
+	for len(cells) > 1 {
+		parents := make([]*cell.Cell, len(cells)/2)
+		for i := range parents {
+			parents[i] = cell.BeginCell().
+				MustStoreRef(cells[i*2]).
+				MustStoreRef(cells[i*2+1]).
+				EndCell()
+		}
+		cells = parents
+	}
+
+	return cells[0], nil
 }
 
-type MerkleTree struct {
-	levels [][][32]byte
-	root   [32]byte
-}
+func CreateTONMerkleProof(root *cell.Cell, pieceIdx, piecesNum uint32) (*cell.Cell, error) {
+	if root == nil {
+		return nil, errors.New("merkle root is nil")
+	}
+	if pieceIdx >= piecesNum {
+		return nil, fmt.Errorf("piece index %d out of range [0, %d)", pieceIdx, piecesNum)
+	}
 
-func HashChunk(data []byte) [32]byte {
-	h := sha256.New()
-	h.Write([]byte{leafPrefix})
-	h.Write(data)
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
-}
+	depth, _, err := merkleTreeShape(int(piecesNum))
+	if err != nil {
+		return nil, err
+	}
 
-func hashInternal(left, right [32]byte) [32]byte {
-	h := sha256.New()
-	h.Write([]byte{internalPrefix})
-	h.Write(left[:])
-	h.Write(right[:])
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
-}
-
-func BuildMerkleTree(leaves [][32]byte) *MerkleTree {
-	if len(leaves) == 0 {
-		return &MerkleTree{
-			root: sha256.Sum256(nil),
+	builder := cell.NewMerkleProofBuilder(root)
+	cur := builder.Root()
+	if _, err := cur.BeginParse(); err != nil {
+		return nil, err
+	}
+	for bit := int(depth) - 1; bit >= 0; bit-- {
+		refIdx := int((pieceIdx >> uint(bit)) & 1)
+		cur, err = cur.PeekRef(refIdx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := cur.BeginParse(); err != nil {
+			return nil, err
 		}
 	}
 
-	cur := make([][32]byte, len(leaves))
-	copy(cur, leaves)
-	levels := [][][32]byte{cur}
+	return builder.CreateProof()
+}
 
-	for len(cur) > 1 {
-		nextLen := (len(cur) + 1) / 2
-		next := make([][32]byte, 0, nextLen)
-		for i := 0; i < len(cur); i += 2 {
-			left := cur[i]
-			right := left
-			if i+1 < len(cur) {
-				right = cur[i+1]
-			}
-			next = append(next, hashInternal(left, right))
+func VerifyTONMerkleProof(rootHash []byte, proofCell *cell.Cell, pieceIdx, piecesNum uint32, pieceData []byte) error {
+	if proofCell == nil {
+		return errors.New("proof cell is nil")
+	}
+	if pieceIdx >= piecesNum {
+		return fmt.Errorf("piece index %d out of range [0, %d)", pieceIdx, piecesNum)
+	}
+
+	if err := cell.CheckProof(proofCell, rootHash); err != nil {
+		return fmt.Errorf("merkle proof root check failed: %w", err)
+	}
+	unwrapped, err := cell.UnwrapProof(proofCell, rootHash)
+	if err != nil {
+		return fmt.Errorf("unwrap merkle proof: %w", err)
+	}
+
+	depth, _, err := merkleTreeShape(int(piecesNum))
+	if err != nil {
+		return err
+	}
+
+	cur, err := unwrapped.BeginParse()
+	if err != nil {
+		return fmt.Errorf("parse unwrapped proof: %w", err)
+	}
+	for bit := int(depth) - 1; bit >= 0; bit-- {
+		isLeft := (pieceIdx & (1 << uint(bit))) == 0
+		leftRef, err := cur.LoadRef()
+		if err != nil {
+			return fmt.Errorf("load left merkle branch: %w", err)
 		}
-		levels = append(levels, next)
-		cur = next
-	}
-
-	return &MerkleTree{
-		levels: levels,
-		root:   cur[0],
-	}
-}
-
-func (t *MerkleTree) Root() [32]byte {
-	if t == nil {
-		return sha256.Sum256(nil)
-	}
-	return t.root
-}
-
-func (t *MerkleTree) RootHex() string {
-	r := t.Root()
-	return hex.EncodeToString(r[:])
-}
-
-func (t *MerkleTree) LeafCount() int64 {
-	if t == nil || len(t.levels) == 0 {
-		return 0
-	}
-	return int64(len(t.levels[0]))
-}
-
-func (t *MerkleTree) Proof(index int64) (MerkleProof, error) {
-	if t == nil || len(t.levels) == 0 {
-		return MerkleProof{}, errors.New("merkle tree is empty")
-	}
-	if index < 0 || index >= int64(len(t.levels[0])) {
-		return MerkleProof{}, fmt.Errorf("chunk index %d out of range [0, %d)", index, len(t.levels[0]))
-	}
-
-	steps := make([]ProofStep, 0, len(t.levels)-1)
-	idx := int(index)
-	for lvl := 0; lvl < len(t.levels)-1; lvl++ {
-		nodes := t.levels[lvl]
-		if idx%2 == 0 {
-			siblingIdx := idx + 1
-			if siblingIdx >= len(nodes) {
-				siblingIdx = idx
-			}
-			steps = append(steps, ProofStep{
-				Hash:   nodes[siblingIdx],
-				IsLeft: false,
-			})
-		} else {
-			steps = append(steps, ProofStep{
-				Hash:   nodes[idx-1],
-				IsLeft: true,
-			})
+		if isLeft {
+			cur = leftRef
+			continue
 		}
-		idx /= 2
-	}
-
-	return MerkleProof{
-		ChunkIndex: index,
-		LeafHash:   t.levels[0][int(index)],
-		Steps:      steps,
-	}, nil
-}
-
-func VerifyProof(root [32]byte, proof MerkleProof) bool {
-	cur := proof.LeafHash
-	for _, step := range proof.Steps {
-		if step.IsLeft {
-			cur = hashInternal(step.Hash, cur)
-		} else {
-			cur = hashInternal(cur, step.Hash)
+		rightRef, err := cur.LoadRef()
+		if err != nil {
+			return fmt.Errorf("load right merkle branch: %w", err)
 		}
+		cur = rightRef
 	}
-	return cur == root
+
+	leafHash, err := cur.LoadSlice(256)
+	if err != nil {
+		return fmt.Errorf("load leaf hash: %w", err)
+	}
+
+	got := HashPiece(pieceData)
+	if !bytes.Equal(leafHash, got[:]) {
+		return fmt.Errorf("piece %d hash mismatch", pieceIdx)
+	}
+	return nil
 }
 
-func VerifyChunkData(root [32]byte, index int64, data []byte, steps []ProofStep) bool {
-	return VerifyProof(root, MerkleProof{
-		ChunkIndex: index,
-		LeafHash:   HashChunk(data),
-		Steps:      steps,
-	})
+func merkleTreeShape(leaves int) (uint16, int, error) {
+	if leaves <= 0 {
+		return 0, 0, errors.New("empty merkle tree")
+	}
+	var depth uint16
+	padded := 1
+	for padded < leaves {
+		if padded > int(^uint(0)>>1)/2 {
+			return 0, 0, errors.New("merkle tree too large")
+		}
+		padded <<= 1
+		depth++
+	}
+	return depth, padded, nil
 }

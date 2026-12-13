@@ -1,9 +1,11 @@
 package pinner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	tonaddress "github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-storage-provider/pkg/transport"
 )
 
 type MockBagRecord struct {
@@ -22,6 +27,7 @@ type MockBagRecord struct {
 	ExpiresAt  int64
 }
 
+// MockProvider is an HTTP pinning gateway test double for offline unit tests.
 type MockProvider struct {
 	mu                   sync.RWMutex
 	ProviderID           string
@@ -232,3 +238,51 @@ func (m *MockProvider) handleBagStatus(w http.ResponseWriter, bagID string) {
 		ExpiresAt:       rec.ExpiresAt,
 	})
 }
+
+// MockTONProviderTransport simulates ADNL/RLDP2 TON Storage provider queries offline.
+type MockTONProviderTransport struct {
+	mu      sync.RWMutex
+	Rates   map[string]*transport.StorageRatesResponse
+	Storage map[string]*transport.StorageResponse
+	Errors  map[string]error
+}
+
+func NewMockTONProviderTransport() *MockTONProviderTransport {
+	return &MockTONProviderTransport{
+		Rates:   make(map[string]*transport.StorageRatesResponse),
+		Storage: make(map[string]*transport.StorageResponse),
+		Errors:  make(map[string]error),
+	}
+}
+
+func (m *MockTONProviderTransport) GetStorageRates(_ context.Context, providerKey []byte, _ uint64) (*transport.StorageRatesResponse, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	k := hex.EncodeToString(providerKey)
+	if err, ok := m.Errors[k]; ok && err != nil {
+		return nil, err
+	}
+	resp, ok := m.Rates[k]
+	if !ok {
+		return nil, errors.New("provider not found in mock dht")
+	}
+	cp := *resp
+	return &cp, nil
+}
+
+func (m *MockTONProviderTransport) RequestStorageInfo(_ context.Context, providerKey []byte, _ *tonaddress.Address, _ uint64) (*transport.StorageResponse, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	k := hex.EncodeToString(providerKey)
+	if err, ok := m.Errors[k]; ok && err != nil {
+		return nil, err
+	}
+	resp, ok := m.Storage[k]
+	if !ok {
+		return nil, errors.New("contract not found on provider")
+	}
+	cp := *resp
+	return &cp, nil
+}
+
+func (m *MockTONProviderTransport) Close() {}

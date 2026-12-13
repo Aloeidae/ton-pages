@@ -11,8 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,7 +45,7 @@ func (p ProviderInfo) IsHealthy() bool {
 	}
 	if p.Status != "" {
 		s := strings.ToLower(strings.TrimSpace(p.Status))
-		return s == "ok" || s == "healthy" || s == "active"
+		return s == "ok" || s == "healthy" || s == "active" || s == "available"
 	}
 	return true
 }
@@ -64,6 +62,8 @@ type ProbedProvider struct {
 type PinOptions struct {
 	BagID           string
 	BagDir          string
+	RootHash        string
+	PieceSize       int64
 	TotalSize       int64
 	ChunkCount      int64
 	HeaderHash      string
@@ -71,6 +71,8 @@ type PinOptions struct {
 	Replicas        int
 	MaxPriceNanoton uint64
 	LeaseDays       int
+	OwnerAddress    string
+	GlobalConfig    string
 	DryRun          bool
 }
 
@@ -80,13 +82,15 @@ type PinFailure struct {
 }
 
 type PinResult struct {
-	BagID    string           `json:"bag_id"`
-	DryRun   bool             `json:"dry_run"`
-	Replicas int              `json:"replicas"`
-	Probed   []ProbedProvider `json:"probed"`
-	Selected []string         `json:"selected"`
-	Leases   []ProviderLease  `json:"leases"`
-	Failures []PinFailure     `json:"failures,omitempty"`
+	Mode            string                  `json:"mode"`
+	BagID           string                  `json:"bag_id"`
+	DryRun          bool                    `json:"dry_run"`
+	Replicas        int                     `json:"replicas"`
+	Probed          []ProbedProvider        `json:"probed"`
+	Selected        []string                `json:"selected"`
+	Leases          []ProviderLease         `json:"leases"`
+	StorageContract *StorageContractPayload `json:"storage_contract,omitempty"`
+	Failures        []PinFailure            `json:"failures,omitempty"`
 }
 
 type BagRemoteStatus struct {
@@ -101,17 +105,18 @@ type BagRemoteStatus struct {
 }
 
 type LeaseHealth struct {
-	ProviderURL   string `json:"provider_url"`
-	ProviderID    string `json:"provider_id,omitempty"`
-	Reachable     bool   `json:"reachable"`
-	Active        bool   `json:"active"`
-	Expiring      bool   `json:"expiring"`
-	Expired       bool   `json:"expired"`
-	Status        string `json:"status"`
-	ExpiresAt     int64  `json:"expires_at"`
-	RemainingSec  int64  `json:"remaining_sec"`
-	LatencyMs     int64  `json:"latency_ms"`
-	Error         string `json:"error,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	ProviderURL  string `json:"provider_url"`
+	ProviderID   string `json:"provider_id,omitempty"`
+	Reachable    bool   `json:"reachable"`
+	Active       bool   `json:"active"`
+	Expiring     bool   `json:"expiring"`
+	Expired      bool   `json:"expired"`
+	Status       string `json:"status"`
+	ExpiresAt    int64  `json:"expires_at"`
+	RemainingSec int64  `json:"remaining_sec"`
+	LatencyMs    int64  `json:"latency_ms"`
+	Error        string `json:"error,omitempty"`
 }
 
 type BagHealth struct {
@@ -129,9 +134,10 @@ type BagHealth struct {
 }
 
 type StatusOptions struct {
-	MinReplicas int
-	RenewBefore time.Duration
-	Now         func() time.Time
+	MinReplicas  int
+	RenewBefore  time.Duration
+	GlobalConfig string
+	Now          func() time.Time
 }
 
 type StatusReport struct {
@@ -157,8 +163,9 @@ type pinAPIResponse struct {
 }
 
 type Client struct {
-	HTTPClient *http.Client
-	Now        func() time.Time
+	HTTPClient   *http.Client
+	TONTransport TONProviderTransport
+	Now          func() time.Time
 }
 
 func NewClient(timeout time.Duration) *Client {
@@ -209,6 +216,7 @@ func EstimateLeaseCostNanoton(sizeBytes int64, leaseDays int, pricePerMBDay uint
 	return unitDays * pricePerMBDay
 }
 
+// ProbeProvider queries an HTTP pinning gateway's /api/v1/info endpoint.
 func (c *Client) ProbeProvider(ctx context.Context, rawURL string) (ProviderInfo, int64, error) {
 	base := normalizeURL(rawURL)
 	start := time.Now()
@@ -256,17 +264,40 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 
 	providers := dedupeURLs(opts.Providers)
 	if len(providers) == 0 {
-		return nil, errors.New("at least one provider URL is required")
+		return nil, errors.New("at least one provider (TON Storage provider key or HTTP gateway URL) is required")
 	}
 
+	var httpCount, tonCount int
+	for _, p := range providers {
+		switch {
+		case isHTTPProvider(p):
+			httpCount++
+		default:
+			if _, _, ok := ParseTONProviderKey(p); ok {
+				tonCount++
+			} else {
+				return nil, fmt.Errorf("invalid provider %q: expected 64-hex TON Storage provider key (or provider:<hex>) or http(s):// gateway URL", p)
+			}
+		}
+	}
+	if httpCount > 0 && tonCount > 0 {
+		return nil, errors.New("cannot mix native TON Storage provider keys and HTTP gateway URLs in one pin call")
+	}
+	if tonCount > 0 {
+		return c.pinTONProviders(ctx, opts, bagID, providers, replicas, leaseDays)
+	}
+
+	return c.pinHTTPGateways(ctx, opts, bagID, providers, replicas, leaseDays)
+}
+
+func (c *Client) pinHTTPGateways(ctx context.Context, opts PinOptions, bagID string, providers []string, replicas, leaseDays int) (*PinResult, error) {
 	var payloadBytes []byte
 	var expectedProofHash string
 	totalSize := opts.TotalSize
 	if opts.BagDir != "" {
-		archivePath := filepath.Join(opts.BagDir, bag.ArchiveFileName)
-		raw, err := os.ReadFile(archivePath)
+		raw, err := bag.ReadBundleBytes(opts.BagDir)
 		if err != nil {
-			return nil, fmt.Errorf("read bag archive: %w", err)
+			return nil, fmt.Errorf("read bag payload: %w", err)
 		}
 		payloadBytes = raw
 		sum := sha256.Sum256(raw)
@@ -335,6 +366,7 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 	})
 
 	result := &PinResult{
+		Mode:     ModeHTTPGateway,
 		BagID:    bagID,
 		DryRun:   opts.DryRun,
 		Replicas: replicas,
@@ -355,7 +387,7 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 		return result, nil
 	}
 
-	// Attempt top N eligible providers concurrently, then spill over to remaining backups on failure.
+	// Attempt top N eligible gateways concurrently, then spill over to remaining backups on failure.
 	cursor := 0
 	for len(result.Leases) < replicas && cursor < len(eligible) {
 		needed := replicas - len(result.Leases)
@@ -377,7 +409,7 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 			bwg.Add(1)
 			go func(idx int, cand ProbedProvider) {
 				defer bwg.Done()
-				lease, err := c.pinOne(ctx, cand, bagID, payloadBytes, expectedProofHash, totalSize, opts.ChunkCount, opts.HeaderHash, leaseDays, opts.MaxPriceNanoton)
+				lease, err := c.pinOneHTTP(ctx, cand, bagID, payloadBytes, expectedProofHash, totalSize, opts.ChunkCount, opts.HeaderHash, leaseDays, opts.MaxPriceNanoton)
 				attempts[idx] = attempt{lease: lease, url: cand.URL, err: err}
 			}(i, candidate)
 		}
@@ -406,7 +438,7 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 	return result, nil
 }
 
-func (c *Client) pinOne(
+func (c *Client) pinOneHTTP(
 	ctx context.Context,
 	cand ProbedProvider,
 	bagID string,
@@ -498,6 +530,7 @@ func (c *Client) pinOne(
 	}
 
 	return ProviderLease{
+		Mode:            ModeHTTPGateway,
 		ProviderURL:     cand.URL,
 		ProviderID:      providerID,
 		ContractAddress: pr.ContractAddress,
@@ -561,7 +594,15 @@ func (c *Client) CheckBagHealth(ctx context.Context, bs BagState, opts StatusOpt
 		wg.Add(1)
 		go func(idx int, lease ProviderLease) {
 			defer wg.Done()
+			if lease.Mode == ModeTONProvider || (!isHTTPProvider(lease.ProviderURL) && lease.ProviderURL != "") {
+				if _, _, ok := ParseTONProviderKey(lease.ProviderURL); ok || lease.Mode == ModeTONProvider {
+					leases[idx] = c.checkTONLeaseHealth(ctx, bs, lease, nowUnix, renewBefore, opts.GlobalConfig)
+					return
+				}
+			}
+
 			lh := LeaseHealth{
+				Mode:        ModeHTTPGateway,
 				ProviderURL: lease.ProviderURL,
 				ProviderID:  lease.ProviderID,
 				ExpiresAt:   lease.ExpiresAt,
