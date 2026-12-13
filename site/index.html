@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ton-pages | Static Sites for the Decentralized TON Internet</title>
+  <meta name="description" content="Pack static builds into deterministic TON Storage bags, seed and pin across independent storage providers, update .ton DNS atomically, and roll back in one command." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="canvas">
+    <!-- Top Mondrian navigation band -->
+    <header class="row topbar">
+      <div class="cell cell--red brand-mark">TON</div>
+      <div class="cell cell--white topbar-title">
+        <span class="site-name">
+          ton-pages
+          <span class="version-tag">v0.2.0</span>
+        </span>
+        <span class="mono-note">NO SERVERS / NO CDN / 100% ON-CHAIN DNS + TON STORAGE</span>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#workflow">Workflow</a>
+        <a href="#builder">Builder</a>
+        <a href="#suite">TON OSS</a>
+        <a href="https://github.com/Aloeidae/ton-pages" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+      <div class="cell cell--blue status-square" id="transport-badge">
+        <span>TON</span>
+        <span>WWW</span>
+      </div>
+    </header>
+
+    <!-- Hero composition -->
+    <section class="row hero">
+      <div class="hero-left">
+        <div class="cell cell--white hero-main">
+          <div class="kicker">
+            <span class="kicker-dot"></span>
+            GITHUB PAGES FOR THE DECENTRALIZED TON INTERNET
+          </div>
+          <h1>Ship static sites to .ton with one command.</h1>
+          <p class="hero-lead">
+            <code>ton-pages</code> packs any static build into a real TON Storage bag, seeds it on ADNL/DHT, generates Storage Contract V1 and TEP-81 DNS payloads in one Wallet W5 approval, and verifies live reachability without central servers.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn--primary" href="#builder">Generate Deploy Workflow</a>
+            <a class="btn btn--yellow" href="https://github.com/Aloeidae/ton-pages/releases/tag/v0.2.0" target="_blank" rel="noreferrer">Download v0.2.0 Binary</a>
+            <a class="btn" href="#workflow">See 5-Step Pipeline</a>
+          </div>
+        </div>
+
+        <div class="hero-subgrid">
+          <div class="cell cell--yellow stat-block">
+            <div class="stat-num">128 KiB</div>
+            <div class="stat-label">TON Cell Merkle Chunks</div>
+          </div>
+          <div class="cell cell--white stat-block">
+            <div class="stat-num">Zero Keys in CI</div>
+            <div class="stat-label">Atomic Wallet W5 / TonConnect Approval</div>
+          </div>
+          <div class="cell cell--ink stat-block">
+            <div class="stat-num">0 External</div>
+            <div class="stat-label">Network Calls in This Page</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-right">
+        <div class="hero-right-top">
+          <div class="cell cell--blue bag-card">
+            <div class="bag-label">Live Bag Inspector</div>
+            <div class="bag-hash" id="bag-id-box">Probing X-Ton-Bag-Id header...</div>
+            <div class="mono-note" id="bag-origin-note">Works via ton-pages preview, Tonutils-Proxy, and Tonnet-Browser.</div>
+          </div>
+          <div class="cell cell--yellow"></div>
+        </div>
+
+        <div class="hero-right-mid">
+          <div class="cell cell--red"></div>
+          <div class="cell cell--white press-block">
+            <div class="bag-label">Quick Start</div>
+            <pre class="press-code">ton-pages pack --dir ./dist --spa
+ton-pages preview --bag .ton-pages/bag
+ton-pages seed --bag .ton-pages/bag</pre>
+          </div>
+        </div>
+
+        <div class="cell cell--ink press-block">
+          <div class="bag-label" style="color: var(--yellow);">TON WWW Compatibility</div>
+          <pre class="press-code">Bag format:   tonutils-storage TorrentInfo + Header
+DNS record:   TEP-81 change_dns_record (0x4eb1f0f9)
+Browsers:     Tonnet-Browser, Tonutils-Proxy, HTTP gateways
+Zero leaks:   Self-contained HTML/CSS/SVG (no external CDNs)</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 01: Pipeline -->
+    <div class="row section-head" id="workflow">
+      <div class="cell cell--yellow section-index">01</div>
+      <div class="cell cell--white section-title">
+        <h2>The 5-Step Decentralized Publish Pipeline</h2>
+      </div>
+      <div class="cell cell--paper section-meta">Pack / Preview / Seed / Point / Verify</div>
+    </div>
+
+    <section class="row steps-row-1">
+      <article class="cell cell--white step-card">
+        <div>
+          <div class="step-top">
+            <span class="step-num">STEP 01</span>
+            <span class="step-tag">Deterministic Bag</span>
+          </div>
+          <h3>Pack</h3>
+          <p>Walks your build directory in sorted POSIX order, builds a real <code>tonutils-storage</code> Cell Merkle tree, and outputs a reproducible 256-bit <code>BagID</code> plus SPA and <code>_redirects</code> metadata.</p>
+        </div>
+        <div class="cmd-pill">ton-pages pack --dir ./site --spa</div>
+      </article>
+
+      <article class="cell cell--yellow step-card">
+        <div>
+          <div class="step-top">
+            <span class="step-num">STEP 02</span>
+            <span class="step-tag">Local QA</span>
+          </div>
+          <h3>Preview</h3>
+          <p>Serves the exact packed bag locally before spending a single nanoton. Honors <code>_redirects</code>, SPA fallbacks, MIME types, and emits the live <code>X-Ton-Bag-Id</code> header.</p>
+        </div>
+        <div class="cmd-pill">ton-pages preview --bag .ton-pages/bag</div>
+      </article>
+
+      <article class="cell cell--blue step-card">
+        <div>
+          <div class="step-top">
+            <span class="step-num">STEP 03</span>
+            <span class="step-tag">ADNL / DHT Swarm</span>
+          </div>
+          <h3>Seed &amp; Pin</h3>
+          <p>Seeds your new bag over ADNL/DHT until independent TON Storage providers finish syncing, and builds real Storage Contract V1 deployment BoCs for on-chain proof-of-storage.</p>
+        </div>
+        <div class="cmd-pill">ton-pages seed --until-synced --providers ...</div>
+      </article>
+    </section>
+
+    <section class="row steps-row-2">
+      <article class="cell cell--white step-card">
+        <div>
+          <div class="step-top">
+            <span class="step-num">STEP 04</span>
+            <span class="step-tag">Atomic Wallet W5</span>
+          </div>
+          <h3>Point .ton Domain</h3>
+          <p>Combines the Storage Contract V1 funding message and the TEP-81 <code>storage</code> DNS record update into one atomic Wallet W5 / TonConnect bundle. Your private keys never touch CI.</p>
+        </div>
+        <div class="cmd-pill">ton-pages deploy --dir ./site --domain myapp.ton --tonconnect-link</div>
+      </article>
+
+      <article class="cell cell--white step-card">
+        <div>
+          <div class="step-top">
+            <span class="step-num">STEP 05</span>
+            <span class="step-tag">Liteserver + Rollback</span>
+          </div>
+          <h3>Verify &amp; Roll Back</h3>
+          <p>Resolves <code>.ton</code> DNS directly via TON liteservers, checks live ADNL/RLDP2 reachability, monitors provider lease health in CI, and reverts to any prior verified <code>BagID</code> in one command.</p>
+        </div>
+        <div class="cmd-pill">ton-pages rollback --domain myapp.ton</div>
+      </article>
+
+      <div class="cell cell--red step-card">
+        <div class="step-top">
+          <span class="step-num">CI/CD</span>
+          <span class="step-tag">Action v0.2.0</span>
+        </div>
+        <h3>GitHub Action</h3>
+        <p>Downloads the SHA-256 verified prebuilt binary for <code>Aloeidae/ton-pages@v0.2.0</code> and outputs <code>bag-id</code>, <code>dns-link</code>, and <code>atomic-bundle</code>.</p>
+      </div>
+    </section>
+
+    <!-- Section 02: Interactive Command & Action Builder -->
+    <div class="row section-head" id="builder">
+      <div class="cell cell--red section-index">02</div>
+      <div class="cell cell--white section-title">
+        <h2>Interactive Deploy &amp; GitHub Action Builder</h2>
+      </div>
+      <div class="cell cell--yellow section-meta">100% Client-Side</div>
+    </div>
+
+    <section class="row builder-grid">
+      <div class="cell cell--white">
+        <form class="form-stack" id="builder-form" onsubmit="return false;">
+          <div class="field">
+            <label for="inp-domain">Target .ton Domain</label>
+            <input id="inp-domain" type="text" value="tonpages.ton" />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="inp-dir">Build Directory</label>
+              <input id="inp-dir" type="text" value="./site" />
+            </div>
+            <div class="field">
+              <label for="inp-replicas">Storage Replicas</label>
+              <input id="inp-replicas" type="number" min="1" max="10" value="3" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="inp-mode">Provider Mode</label>
+            <select id="inp-mode">
+              <option value="ton-storage-provider">Native TON Storage Providers (ADNL / Storage V1)</option>
+              <option value="http-gateway">HTTP Pinning Gateway</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="inp-owner">Owner Wallet Address (for Storage Contract V1)</label>
+            <input id="inp-owner" type="text" value="EQD4FPq-PRDieyQKkizFTRtSDyucUIqrj0v_zXJmqaDp6_0t" />
+          </div>
+          <div class="check-row">
+            <label class="check-item"><input id="inp-spa" type="checkbox" checked /> SPA Fallback</label>
+            <label class="check-item"><input id="inp-adnl" type="checkbox" checked /> Verify via ADNL</label>
+            <label class="check-item"><input id="inp-dry" type="checkbox" /> Dry Run</label>
+          </div>
+        </form>
+      </div>
+
+      <div class="output-stack">
+        <div class="tabs">
+          <button class="tab-btn is-active" type="button" data-tab="cli">CLI Pipeline</button>
+          <button class="tab-btn" type="button" data-tab="action">GitHub Action YAML</button>
+          <button class="copy-btn" type="button" id="copy-btn">Copy</button>
+        </div>
+        <pre class="code-panel" id="code-output"></pre>
+      </div>
+    </section>
+
+    <!-- Section 03: Flagship TON OSS Suite -->
+    <div class="row section-head" id="suite">
+      <div class="cell cell--blue section-index">03</div>
+      <div class="cell cell--white section-title">
+        <h2>Independent TON Infrastructure Suite</h2>
+      </div>
+      <div class="cell cell--paper section-meta">MIT Licensed · Open Source</div>
+    </div>
+
+    <section class="row suite-grid">
+      <article class="cell cell--white suite-card">
+        <div>
+          <div class="suite-header">
+            <span class="suite-name">ton-pages</span>
+            <span class="suite-badge">v0.2.0 · Go</span>
+          </div>
+          <p>Static site publishing for TON WWW: real <code>tonutils-storage</code> bags, ADNL seeding, Storage Contract V1 pinning, atomic Wallet W5 DNS updates, and rollback.</p>
+          <ul class="suite-list">
+            <li>Compatible with <code>Tonnet-Browser</code> &amp; <code>Tonutils-Proxy</code></li>
+            <li>TVM-tested bounded <code>PagesRegistry</code> in Tolk 1.5</li>
+            <li>Prebuilt binaries for Linux, macOS, Windows</li>
+          </ul>
+        </div>
+        <a class="suite-foot" href="https://github.com/Aloeidae/ton-pages" target="_blank" rel="noreferrer">
+          <span>Aloeidae/ton-pages</span>
+          <span>View Repo -&gt;</span>
+        </a>
+      </article>
+
+      <article class="cell cell--yellow suite-card">
+        <div>
+          <div class="suite-header">
+            <span class="suite-name">ton-anvil</span>
+            <span class="suite-badge">v0.2.0 · TS</span>
+          </div>
+          <p>Local TON dApp &amp; Telegram Mini App harness: WASM TVM, TonAPI v2, Toncenter v2/v3, NaCl Local TonConnect bridge, compiled TEP-74/TEP-62 contracts, and mainnet forking.</p>
+          <ul class="suite-list">
+            <li>Playwright E2E fixtures &amp; signed TMA <code>initData</code></li>
+            <li>One-shot bounce, OOG, and delay fault injection</li>
+            <li>Companion <code>--upstream</code> mode for <code>acton simulator</code></li>
+          </ul>
+        </div>
+        <a class="suite-foot" href="https://github.com/Aloeidae/ton-anvil" target="_blank" rel="noreferrer">
+          <span>Aloeidae/ton-anvil</span>
+          <span>View Repo -&gt;</span>
+        </a>
+      </article>
+
+      <article class="cell cell--blue suite-card">
+        <div>
+          <div class="suite-header">
+            <span class="suite-name">ton-mesh</span>
+            <span class="suite-badge">v0.3.0 · Go</span>
+          </div>
+          <p>Peer-to-peer encrypted mesh VPN with its control plane on TON: ADNL/DHT discovery, on-chain Tolk <code>MeshACL</code> (whitelist, blinded hash, or TEP-62 NFT-gated), and QUIC + PQC.</p>
+          <ul class="suite-list">
+            <li>2-command <code>expose</code> / <code>connect</code> private tunnels</li>
+            <li>Hybrid X25519 + ML-KEM-768 post-quantum crypto</li>
+            <li>Linux TUN, macOS <code>utun</code>, Windows WinTun</li>
+          </ul>
+        </div>
+        <a class="suite-foot" href="https://github.com/Aloeidae/ton-mesh" target="_blank" rel="noreferrer">
+          <span>Aloeidae/ton-mesh</span>
+          <span>View Repo -&gt;</span>
+        </a>
+      </article>
+    </section>
+
+    <!-- Footer Mondrian bar -->
+    <footer class="row footer-grid">
+      <div class="cell cell--red"></div>
+      <div class="cell cell--white footer-note">
+        Built and packed with ton-pages v0.2.0 · MIT License
+      </div>
+      <div class="cell cell--paper footer-note">
+        Zero trackers · Zero external fonts · Ready for TON Storage &amp; .ton DNS
+      </div>
+      <div class="cell cell--yellow footer-note" style="justify-content:center;font-weight:900;">
+        .TON WWW
+      </div>
+    </footer>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

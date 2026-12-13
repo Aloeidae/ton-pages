@@ -1,0 +1,24 @@
+name: Site Bag Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/site-pack.yml'
+  workflow_dispatch:
+
+jobs:
+  pack-and-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Pack and verify Mondrian site bag
+        run: |
+          go build -o ton-pages ./cmd/ton-pages
+          ./ton-pages pack --dir ./site --out .ton-pages/bag --spa --description "ton-pages Mondrian site"
+          ./ton-pages pack --verify --out .ton-pages/bag
