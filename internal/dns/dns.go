@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	tonaddress "github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -192,7 +191,11 @@ func BuildUpdatePlan(opts UpdateOptions) (*UpdatePlan, error) {
 	if amount == 0 {
 		amount = DefaultDNSAmountNanoton
 	}
-	dnsTarget := normalizeTargetAddress(opts.DNSAddress, domain)
+	rawDNSAddr := strings.TrimSpace(opts.DNSAddress)
+	if rawDNSAddr == "" && opts.OnChain != nil {
+		rawDNSAddr = strings.TrimSpace(opts.OnChain.NFTAddress)
+	}
+	dnsTarget := normalizeTargetAddress(rawDNSAddr, domain)
 	registryTarget := normalizeTargetAddress(opts.RegistryAddress, "pages-registry."+domain)
 
 	storageKey := CategoryKey("storage")
@@ -400,8 +403,8 @@ func normalizeTargetAddress(raw, fallback string) string {
 	if trimmed == "" {
 		return fallback
 	}
-	if addr, err := tonaddress.ParseAddr(trimmed); err == nil {
-		return addr.String()
+	if addr, err := ValidateTONAddress(trimmed); err == nil {
+		return addr.Bounce(true).String()
 	}
 	return trimmed
 }

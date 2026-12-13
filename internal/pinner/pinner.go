@@ -276,7 +276,7 @@ func (c *Client) Pin(ctx context.Context, opts PinOptions) (*PinResult, error) {
 			if _, _, ok := ParseTONProviderKey(p); ok {
 				tonCount++
 			} else {
-				return nil, fmt.Errorf("invalid provider %q: expected 64-hex TON Storage provider key (or provider:<hex>) or http(s):// gateway URL", p)
+				return nil, fmt.Errorf("invalid provider %q: expected 64-hex TON Storage provider key (ton://<hex> or provider:<hex>) or http(s):// gateway URL", p)
 			}
 		}
 	}

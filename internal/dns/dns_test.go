@@ -13,6 +13,7 @@ import (
 
 	tonaddress "github.com/xssnick/tonutils-go/address"
 	tondns "github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-go/ton/nft"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -386,5 +387,75 @@ func TestBuildAtomicBundleMessageOrderAndValidBOCs(t *testing.T) {
 	}
 	if bundleNoReg.MessageCount != 2 || len(bundleNoReg.Messages) != 2 {
 		t.Fatalf("expected 2 messages without registry, got %d", len(bundleNoReg.Messages))
+	}
+}
+
+func TestRawDNSAddressNormalizationAndOnChainNFTFallback(t *testing.T) {
+	rawNFT := "0:d93c503581b55b640c3889a5597eff8529285f9df071e58cbd8800dd6c02a1cb"
+	parsedRaw, err := ValidateTONAddress(rawNFT)
+	if err != nil {
+		t.Fatalf("ValidateTONAddress raw: %v", err)
+	}
+	wantEQ := parsedRaw.Bounce(true).String()
+	if !strings.HasPrefix(wantEQ, "EQ") {
+		t.Fatalf("expected EQ bounceable address, got %s", wantEQ)
+	}
+
+	gotEQ, err := FormatBounceableAddress(rawNFT)
+	if err != nil || gotEQ != wantEQ {
+		t.Fatalf("FormatBounceableAddress = %q err=%v, want %q", gotEQ, err, wantEQ)
+	}
+
+	// Verify non-bounceable UQ input is also normalized to bounceable EQ for contract target.
+	uqInput := parsedRaw.Bounce(false).String()
+	planFromRaw, err := BuildUpdatePlan(UpdateOptions{
+		Domain:            "tendytiger.ton",
+		BagID:             strings.Repeat("45", 32),
+		DNSAddress:        rawNFT,
+		IncludeTonConnect: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpdatePlan raw dns address: %v", err)
+	}
+	if planFromRaw.DNSAddress != wantEQ {
+		t.Fatalf("expected DNSAddress %s, got %s", wantEQ, planFromRaw.DNSAddress)
+	}
+	if !strings.HasPrefix(planFromRaw.PrimaryLink, "ton://transfer/"+wantEQ+"?") {
+		t.Fatalf("expected ton://transfer/%s link, got %s", wantEQ, planFromRaw.PrimaryLink)
+	}
+
+	planFromUQ, err := BuildUpdatePlan(UpdateOptions{
+		Domain:     "tendytiger.ton",
+		BagID:      strings.Repeat("45", 32),
+		DNSAddress: uqInput,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpdatePlan UQ dns address: %v", err)
+	}
+	if planFromUQ.DNSAddress != wantEQ {
+		t.Fatalf("expected UQ normalized to %s, got %s", wantEQ, planFromUQ.DNSAddress)
+	}
+
+	resolved := ParseDomainRecords("tendytiger.ton", &tondns.Domain{
+		Records:            cell.NewDict(256),
+		ItemEditableClient: nft.NewItemEditableClient(nil, parsedRaw.Bounce(false)),
+	})
+	if resolved.NFTAddress != wantEQ {
+		t.Fatalf("expected resolved NFTAddress %s, got %s", wantEQ, resolved.NFTAddress)
+	}
+
+	planFromOnChain, err := BuildUpdatePlan(UpdateOptions{
+		Domain:  "tendytiger.ton",
+		BagID:   strings.Repeat("45", 32),
+		OnChain: resolved,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpdatePlan on-chain fallback: %v", err)
+	}
+	if planFromOnChain.DNSAddress != wantEQ {
+		t.Fatalf("expected on-chain NFTAddress fallback %s, got %s", wantEQ, planFromOnChain.DNSAddress)
+	}
+	if !strings.HasPrefix(planFromOnChain.PrimaryLink, "ton://transfer/"+wantEQ+"?") {
+		t.Fatalf("expected ton://transfer/%s link from on-chain fallback, got %s", wantEQ, planFromOnChain.PrimaryLink)
 	}
 }

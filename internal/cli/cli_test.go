@@ -458,3 +458,218 @@ func TestSeedAndPreviewSubcommands(t *testing.T) {
 		t.Fatalf("unexpected preview output: %s", stdout.String())
 	}
 }
+
+func TestProvidersSubcommandAndAutoProvidersIntegration(t *testing.T) {
+	keys := []string{
+		strings.Repeat("11", 32),
+		strings.Repeat("22", 32),
+		strings.Repeat("33", 32),
+		strings.Repeat("44", 32),
+		strings.Repeat("55", 32),
+		strings.Repeat("66", 32),
+	}
+
+	registrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		items := make([]map[string]any, 0, len(keys)+1)
+		items = append(items, map[string]any{
+			"status": 1,
+			"pubkey": strings.Repeat("99", 32),
+			"uptime": 100.0,
+			"rating": 99.0,
+		})
+		for i, k := range keys {
+			items = append(items, map[string]any{
+				"status": 0,
+				"pubkey": k,
+				"uptime": 99.0 - float64(i)*0.2,
+				"rating": 40.0 - float64(i),
+				"price":  uint64(1_000_000 + i*100_000),
+				"location": map[string]string{
+					"country_iso": "ES",
+					"city":        "Malaga",
+				},
+				"telemetry": map[string]float64{
+					"total_provider_space": 5000,
+					"used_provider_space":  1000,
+				},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"providers": items})
+	}))
+	defer registrySrv.Close()
+
+	code, out, errOut := execCLI(t, "providers", "--registry", registrySrv.URL, "--limit", "3", "--format", "csv")
+	if code != 0 {
+		t.Fatalf("providers csv exit=%d stderr=%s", code, errOut)
+	}
+	wantCSV := "ton://" + keys[0] + ",ton://" + keys[1] + ",ton://" + keys[2]
+	if strings.TrimSpace(out) != wantCSV {
+		t.Fatalf("unexpected providers csv:\ngot:  %q\nwant: %q", strings.TrimSpace(out), wantCSV)
+	}
+
+	code, out, errOut = execCLI(t, "providers", "--registry", registrySrv.URL, "--limit", "2", "--json")
+	if code != 0 {
+		t.Fatalf("providers json exit=%d stderr=%s", code, errOut)
+	}
+	var discovered []pinner.DiscoveredProvider
+	if err := json.Unmarshal([]byte(out), &discovered); err != nil {
+		t.Fatalf("decode providers json: %v", err)
+	}
+	if len(discovered) != 2 || discovered[0].PubKey != keys[0] || discovered[1].PubKey != keys[1] {
+		t.Fatalf("unexpected providers json: %+v", discovered)
+	}
+
+	code, out, errOut = execCLI(t, "providers", "--registry", registrySrv.URL, "--limit", "2", "--format", "table")
+	if code != 0 {
+		t.Fatalf("providers table exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "ton://"+keys[0]) || !strings.Contains(out, "ES/Malaga") {
+		t.Fatalf("unexpected providers table output: %s", out)
+	}
+
+	origPinner := newPinnerClient
+	newPinnerClient = func(timeout time.Duration) *pinner.Client {
+		c := pinner.NewClient(timeout)
+		c.TONTransport = mockTONTransport{}
+		return c
+	}
+	defer func() { newPinnerClient = origPinner }()
+
+	rawNFT := "0:d93c503581b55b640c3889a5597eff8529285f9df071e58cbd8800dd6c02a1cb"
+	wantEQ, err := dns.FormatBounceableAddress(rawNFT)
+	if err != nil {
+		t.Fatalf("FormatBounceableAddress: %v", err)
+	}
+
+	origResolve := resolveOnChainDNS
+	resolveOnChainDNS = func(_ context.Context, domain string, _ dns.ResolveOptions) (*dns.ResolvedDomain, error) {
+		return &dns.ResolvedDomain{
+			Domain:     domain,
+			NFTAddress: wantEQ,
+		}, nil
+	}
+	defer func() { resolveOnChainDNS = origResolve }()
+
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<h1>Auto Providers</h1>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	ownerAddr := "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N"
+	code, out, errOut = execCLI(t,
+		"deploy",
+		"--dir", siteDir,
+		"--domain", "tendytiger.ton",
+		"--state-dir", filepath.Join(t.TempDir(), ".ton-pages"),
+		"--providers", "auto",
+		"--registry", registrySrv.URL,
+		"--owner-address", ownerAddr,
+		"--replicas", "2",
+		"--global-config", "mock-config.json",
+		"--tonconnect-link",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("deploy --providers auto exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var dep deployOutput
+	if err := json.Unmarshal([]byte(out), &dep); err != nil {
+		t.Fatalf("decode deploy output: %v", err)
+	}
+	if dep.Pin == nil || len(dep.Pin.Probed) != 6 || len(dep.Pin.Leases) != 2 {
+		t.Fatalf("expected 6 probed candidates and 2 leases for replicas=2, got %+v", dep.Pin)
+	}
+	if dep.DNS == nil || dep.DNS.DNSAddress != wantEQ {
+		t.Fatalf("expected resolved DNS NFT address %s, got %+v", wantEQ, dep.DNS)
+	}
+	if !strings.HasPrefix(dep.DNSLink, "ton://transfer/"+wantEQ+"?") {
+		t.Fatalf("expected ton://transfer/%s DNS link, got %s", wantEQ, dep.DNSLink)
+	}
+
+	bagDir := filepath.Join(t.TempDir(), "bag")
+	if _, err := bag.Pack(bag.PackOptions{SourceDir: siteDir, OutDir: bagDir}); err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	code, out, errOut = execCLI(t,
+		"pin",
+		"--bag", bagDir,
+		"--auto-providers",
+		"--registry", registrySrv.URL,
+		"--owner-address", ownerAddr,
+		"--replicas", "2",
+		"--state", filepath.Join(t.TempDir(), "state.json"),
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("pin --auto-providers exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+
+	code, out, errOut = execCLI(t,
+		"dns-update",
+		"--domain", "tendytiger.ton",
+		"--bag", bagDir,
+		"--global-config", "mock-config.json",
+		"--tonconnect-link",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("dns-update auto-resolve exit=%d stderr=%s", code, errOut)
+	}
+	var dnsPlan dns.UpdatePlan
+	if err := json.Unmarshal([]byte(out), &dnsPlan); err != nil {
+		t.Fatalf("decode dns-update: %v", err)
+	}
+	if dnsPlan.DNSAddress != wantEQ || !strings.HasPrefix(dnsPlan.PrimaryLink, "ton://transfer/"+wantEQ+"?") {
+		t.Fatalf("unexpected dns-update resolved target: %+v", dnsPlan)
+	}
+
+	origSeed := newSeedRunner
+	defer func() { newSeedRunner = origSeed }()
+	var seedMu sync.Mutex
+	var seededProviders []string
+	newSeedRunner = func() *seeder.Runner {
+		return &seeder.Runner{
+			StartSwarm: func(_ context.Context, dir, _ string, _ string) (seeder.SwarmHandle, *seeder.LoadedBag, error) {
+				loaded, err := seeder.LoadPackedBag(dir, nil)
+				return cliMockSwarm{}, loaded, err
+			},
+			SyncChecker: &seedCaptureChecker{onCheck: func(p string) {
+				seedMu.Lock()
+				seededProviders = append(seededProviders, p)
+				seedMu.Unlock()
+			}},
+		}
+	}
+	code, out, errOut = execCLI(t,
+		"seed",
+		"--bag", bagDir,
+		"--until-synced",
+		"--providers", "auto",
+		"--registry", registrySrv.URL,
+		"--min-replicas", "1",
+		"--duration", "2s",
+		"--poll-interval", "10ms",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("seed --providers auto exit=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	seedMu.Lock()
+	gotSeeded := len(seededProviders)
+	seedMu.Unlock()
+	if gotSeeded != 6 {
+		t.Fatalf("expected 6 discovered providers passed to seed, got %d", gotSeeded)
+	}
+}
+
+type seedCaptureChecker struct {
+	onCheck func(provider string)
+}
+
+func (c *seedCaptureChecker) CheckProvider(_ context.Context, _ string, totalSize int64, provider string) seeder.ProviderSyncStatus {
+	if c.onCheck != nil {
+		c.onCheck(provider)
+	}
+	return seeder.ProviderSyncStatus{Provider: provider, Status: "active", Synced: true, DownloadedBytes: totalSize, TotalBytes: totalSize, ProgressPercent: 100}
+}

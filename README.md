@@ -29,31 +29,35 @@ go build -o ton-pages ./cmd/ton-pages
 # 3. Preview the packed bag locally (honors _redirects, SPA fallback, MIME types, X-Ton-Bag-Id)
 ./ton-pages preview --bag .ton-pages/bag --listen 127.0.0.1:8080
 
-# 4a. Pin via real TON Storage providers (ADNL/DHT/RLDP2 -> Storage V1 contract tx)
+# 4a. Discover live mainnet TON Storage providers from mytonprovider.org
+./ton-pages providers --limit 10 --min-uptime 95
+./ton-pages providers --limit 5 --format csv
+
+# 4b. Pin via auto-discovered (or explicit) TON Storage providers (ADNL/DHT/RLDP2 -> Storage V1 contract tx)
 ./ton-pages pin \
   --bag .ton-pages/bag \
-  --providers provider:<64-hex-key-1>,provider:<64-hex-key-2> \
+  --providers auto \
   --owner-address EQ... \
-  --replicas 2 \
+  --replicas 3 \
   --lease-days 30
 
-# 4b. Seed the packed bag on the ADNL/DHT swarm until providers finish syncing
+# 4c. Seed the packed bag on the ADNL/DHT swarm until providers finish syncing
 ./ton-pages seed \
   --bag .ton-pages/bag \
   --listen :0 \
   --duration 10m \
   --until-synced \
-  --providers provider:<64-hex-key-1>,provider:<64-hex-key-2> \
+  --providers auto \
   --min-replicas 2
 
-# 4c. Or pin via an HTTP pinning gateway adapter
+# 4d. Or pin via an HTTP pinning gateway adapter
 ./ton-pages pin \
   --bag .ton-pages/bag \
   --providers https://p1.example.ton,https://p2.example.ton \
   --replicas 2 \
   --max-price-nanoton 50000000
 
-# 5. Build TEP-81 .ton DNS update BoCs (optionally reading live on-chain state)
+# 5. Build TEP-81 .ton DNS update BoCs (resolving the domain's EQ... DNS NFT address via liteserver)
 ./ton-pages dns-update \
   --domain myapp.ton \
   --bag .ton-pages/bag \
@@ -61,13 +65,13 @@ go build -o ton-pages ./cmd/ton-pages
   --wallet-version v5r1 \
   --tonconnect-link
 
-# 6. Full deploy pipeline (pack -> pin -> atomic W5 bundle -> history -> DNS update -> verify)
+# 6. Full deploy pipeline (pack -> auto-discover & pin -> atomic W5 bundle -> history -> DNS update -> verify)
 ./ton-pages deploy \
   --dir ./dist \
   --domain myapp.ton \
-  --providers provider:<64-hex-key-1>,provider:<64-hex-key-2> \
+  --providers auto \
   --owner-address EQ... \
-  --replicas 2 \
+  --replicas 3 \
   --spa \
   --global-config https://ton-blockchain.github.io/global.config.json \
   --json
@@ -93,7 +97,7 @@ go build -o ton-pages ./cmd/ton-pages
 
 | Mode | Format | Behavior |
 | :--- | :--- | :--- |
-| Native TON Storage Provider (`ton-storage-provider`) | 64-hex Ed25519 provider key or `provider:<64-hex>` | Queries providers over ADNL/DHT/RLDP2 (`GetStorageRates`), computes optimal proof spans via `tonutils-storage/provider`, and emits an on-chain TON Storage Contract V1 (`StateInit` + `0x3dc680ae` body BoC + `ton://transfer/...` + TonConnect message). In `deploy`, also emits an `atomic_bundle` combining Storage Contract V1 deploy + `.ton` DNS update (+ optional `PagesRegistry`) for single-approval Wallet W5 signing. `status` verifies provider proofs over RLDP2. |
+| Native TON Storage Provider (`ton-storage-provider`) | `auto`, `ton://<64-hex>`, `provider:<64-hex>`, or 64-hex Ed25519 provider key | With `--providers auto` or `--auto-providers`, queries `mytonprovider.org` for live online mainnet providers (`max(replicas*3, 6)` candidates). Probes providers over ADNL/DHT/RLDP2 (`GetStorageRates`), computes optimal proof spans via `tonutils-storage/provider`, and emits an on-chain TON Storage Contract V1 (`StateInit` + `0x3dc680ae` body BoC + `ton://transfer/...` + TonConnect message). In `deploy`, also emits an `atomic_bundle` combining Storage Contract V1 deploy + `.ton` DNS update (+ optional `PagesRegistry`) for single-approval Wallet W5 signing. `status` verifies provider proofs over RLDP2. |
 | HTTP Pinning Gateway (`http-gateway`) | `http://...` or `https://...` | Probes `/api/v1/info`, uploads the bag stream to `/api/v1/bags` concurrently with spillover retries, verifies returned `bag_id` and `proof_hash`, and checks `/api/v1/bags/<bagId>` during `status` and `seed --until-synced`. |
 
 ## GitHub Action
@@ -165,10 +169,11 @@ jobs:
 | :--- | :--- | :--- |
 | `pack` | `--dir`, `--out` (`.ton-pages/bag`), `--chunk-size` (`131072`), `--spa`, `--include-dotfiles`, `--description`, `--verify`, `--json` | Packs files in sorted POSIX order into a standard TON Storage bag (`files/`, `torrent.info.boc`, `torrent.header.tl`, `manifest.json`) with real TON cell Merkle tree and deterministic `BagID`. `--verify` checks every piece against the Merkle root with TON Merkle proofs. |
 | `preview` | `--bag` (`.ton-pages/bag`), `--listen` (`127.0.0.1:8080`) | Serves files directly from a packed bag directory, honoring `routing.redirects` (`301`/`302`/`200` rewrites), `routing.spa` (`index.html` fallback), `manifest.json` MIME types, path traversal rejection, and `X-Ton-Bag-Id` headers. |
-| `seed` | `--bag` (`.ton-pages/bag`), `--listen` (`:0`), `--global-config`, `--duration` (`10m`), `--until-synced`, `--providers`, `--state` (`.ton-pages/state.json`), `--min-replicas` (`1`), `--poll-interval` (`5s`), `--timeout` (`10s`), `--json` | Loads a packed bag into `tonutils-storage` and seeds it over ADNL/DHT. With `--until-synced`, polls `--providers` until at least `--min-replicas` reach 100% synced, then exits cleanly (exits non-zero on timeout). |
-| `pin` | `--bag`, `--providers`, `--owner-address`, `--global-config`, `--replicas` (`3`), `--max-price-nanoton` (`0`), `--lease-days` (`30`), `--domain`, `--state` (`.ton-pages/state.json`), `--timeout` (`10s`), `--dry-run`, `--json` | Probes native TON Storage providers over ADNL/DHT/RLDP2 to generate Storage V1 contract funding payloads, or uploads to HTTP pinning gateways with spillover retries. Saves leases to `state.json`. |
-| `dns-update` | `--domain`, `--bag`, `--site-adnl`, `--dns-address`, `--registry-address`, `--wallet-version` (`v5r1`), `--amount-nanoton` (`50000000`), `--query-id` (`0`), `--global-config`, `--liteserver`, `--timeout` (`15s`), `--tonconnect-link`, `--json` | Builds standard TEP-81 `change_dns_record` (`0x4eb1f0f9`) BoCs using `tonutils-go/tvm/cell` for `sha256("storage")`, `sha256("site")` (storage BagID `0x7473` and optional ADNL `0xad01`), optional `PagesRegistry` BoC, and `ton://transfer/...` links. Optionally resolves current on-chain records via liteserver. |
-| `deploy` | `--dir`, `--domain`, `--state-dir` (`.ton-pages`), `--out`, `--chunk-size`, `--spa`, `--include-dotfiles`, `--providers`, `--owner-address`, `--replicas` (`2`), `--max-price-nanoton`, `--lease-days`, `--site-adnl`, `--dns-address`, `--registry-address`, `--dns-webhook`, `--wallet-version`, `--tonconnect-link`, `--verify-url`, `--global-config`, `--liteserver`, `--check-adnl`, `--commit`, `--timeout`, `--dry-run`, `--json` | Runs `pack`, `pin`, atomic Wallet W5 / TonConnect bundle generation (`atomic_bundle` in native provider mode), release history recording (`releases.json`), DNS payload generation (plus optional webhook delivery), and post-deploy verification. |
+| `seed` | `--bag` (`.ton-pages/bag`), `--listen` (`:0`), `--global-config`, `--duration` (`10m`), `--until-synced`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--state` (`.ton-pages/state.json`), `--min-replicas` (`1`), `--poll-interval` (`5s`), `--timeout` (`10s`), `--json` | Loads a packed bag into `tonutils-storage` and seeds it over ADNL/DHT. With `--until-synced`, polls `--providers` (or auto-discovered providers) until at least `--min-replicas` reach 100% synced, then exits cleanly (exits non-zero on timeout). |
+| `providers` | `--limit` (`10`), `--min-uptime` (`95`), `--min-free-gb` (`0`), `--registry` (`https://mytonprovider.org/api/v1/providers/search`), `--format` (`table\|csv\|json`), `--timeout` (`10s`), `--json` | Queries live mainnet TON Storage providers, filters online nodes (`status == 0`) above `--min-uptime`, and ranks them by rating then uptime. `--format csv` outputs comma-separated `ton://<pubkey>` URIs ready for `--providers`. |
+| `pin` | `--bag`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--owner-address`, `--global-config`, `--replicas` (`3`), `--max-price-nanoton` (`0`), `--lease-days` (`30`), `--domain`, `--state` (`.ton-pages/state.json`), `--timeout` (`10s`), `--dry-run`, `--json` | Probes native TON Storage providers over ADNL/DHT/RLDP2 to generate Storage V1 contract funding payloads, or uploads to HTTP pinning gateways with spillover retries. Saves leases to `state.json`. |
+| `dns-update` | `--domain`, `--bag`, `--site-adnl`, `--dns-address`, `--registry-address`, `--wallet-version` (`v5r1`), `--amount-nanoton` (`50000000`), `--query-id` (`0`), `--global-config`, `--liteserver`, `--timeout` (`15s`), `--tonconnect-link`, `--json` | Builds standard TEP-81 `change_dns_record` (`0x4eb1f0f9`) BoCs using `tonutils-go/tvm/cell` for `sha256("storage")`, `sha256("site")` (storage BagID `0x7473` and optional ADNL `0xad01`), optional `PagesRegistry` BoC, and `ton://transfer/<EQ...>` links. Normalizes raw `0:...` or `UQ...` addresses to friendly bounceable `EQ...` and auto-resolves the `.ton` DNS NFT contract address when `--global-config` or `--liteserver` is set. |
+| `deploy` | `--dir`, `--domain`, `--state-dir` (`.ton-pages`), `--out`, `--chunk-size`, `--spa`, `--include-dotfiles`, `--providers` (supports `auto`), `--auto-providers`, `--registry`, `--min-uptime` (`95`), `--owner-address`, `--replicas` (`2`), `--max-price-nanoton`, `--lease-days`, `--site-adnl`, `--dns-address`, `--registry-address`, `--dns-webhook`, `--wallet-version`, `--tonconnect-link`, `--verify-url`, `--global-config`, `--liteserver`, `--check-adnl`, `--commit`, `--timeout`, `--dry-run`, `--json` | Runs `pack`, `pin` (with optional auto-discovery), atomic Wallet W5 / TonConnect bundle generation (`atomic_bundle` in native provider mode), release history recording (`releases.json`), DNS payload generation (auto-resolving the `EQ...` DNS NFT address when `--global-config` is set), and post-deploy verification. |
 | `rollback` | `--domain`, `--to`, `--list`, `--state-dir` (`.ton-pages`), `--min-replicas` (`1`), `--site-adnl`, `--dns-address`, `--registry-address`, `--wallet-version`, `--tonconnect-link`, `--global-config`, `--skip-pin-check`, `--timeout`, `--dry-run`, `--json` | Lists prior releases or switches active release back to a previous `release-id` or `bagId`, re-checks live provider pin health, and builds a rollback DNS and `PagesRegistry` payload. |
 | `history` | `--domain`, `--state-dir` (`.ton-pages`), `--limit` (`20`), `--json` | Displays recorded release history (release ID, timestamp, commit SHA, `bagId`, pin count, status). |
 | `verify` | `--domain`, `--expected-bag`, `--expected-adnl`, `--expected-body-sha256`, `--global-config`, `--liteserver`, `--check-adnl`, `--gateway` / `--verify-url`, `--path` (`/`), `--timeout` (`10s`), `--json` | Verifies live `.ton` DNS records on-chain via TON liteserver (plus optional ADNL/RLDP2 DHT probe) and/or fetches over an HTTP gateway with per-stage latency breakdown. |

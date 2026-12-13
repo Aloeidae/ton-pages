@@ -27,6 +27,7 @@ type ResolveOptions struct {
 
 type ResolvedDomain struct {
 	Domain         string `json:"domain"`
+	NFTAddress     string `json:"nft_address,omitempty"`
 	SiteRecordType string `json:"site_record_type,omitempty"`
 	SiteBagID      string `json:"site_bag_id,omitempty"`
 	SiteADNL       string `json:"site_adnl,omitempty"`
@@ -117,7 +118,15 @@ func ConnectLiteClient(ctx context.Context, opts ResolveOptions) (*liteclient.Co
 
 func ParseDomainRecords(domain string, d *tondns.Domain) *ResolvedDomain {
 	out := &ResolvedDomain{Domain: domain}
-	if d == nil || d.Records == nil {
+	if d == nil {
+		return out
+	}
+	if d.ItemEditableClient != nil && d.ItemClient != nil {
+		if nftAddr := d.GetNFTAddress(); nftAddr != nil {
+			out.NFTAddress = nftAddr.Bounce(true).String()
+		}
+	}
+	if d.Records == nil {
 		return out
 	}
 
@@ -210,14 +219,37 @@ func ResolveOnChain(ctx context.Context, rawDomain string, opts ResolveOptions) 
 	return res, nil
 }
 
+func ResolveDomainNFTAddress(ctx context.Context, rawDomain string, opts ResolveOptions) (string, error) {
+	resolved, err := ResolveOnChain(ctx, rawDomain, opts)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(resolved.NFTAddress) == "" {
+		return "", fmt.Errorf("domain %s resolved without an NFT contract address", resolved.Domain)
+	}
+	return resolved.NFTAddress, nil
+}
+
 func ValidateTONAddress(raw string) (*tonaddress.Address, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return nil, errors.New("TON address is empty")
 	}
-	addr, err := tonaddress.ParseAddr(cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("invalid TON address %q: %w", raw, err)
+	if addr, err := tonaddress.ParseAddr(cleaned); err == nil {
+		return addr, nil
 	}
-	return addr, nil
+	if strings.Contains(cleaned, ":") {
+		if addr, err := tonaddress.ParseRawAddr(cleaned); err == nil {
+			return addr, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid TON address %q", raw)
+}
+
+func FormatBounceableAddress(raw string) (string, error) {
+	addr, err := ValidateTONAddress(raw)
+	if err != nil {
+		return "", err
+	}
+	return addr.Bounce(true).String(), nil
 }

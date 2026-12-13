@@ -121,7 +121,7 @@ type StorageContractPayload struct {
 
 func ParseTONProviderKey(spec string) (keyBytes []byte, normalizedHex string, ok bool) {
 	s := strings.TrimSpace(spec)
-	for _, prefix := range []string{"ton-provider://", "ton-provider:", "provider://", "provider:"} {
+	for _, prefix := range []string{"ton-provider://", "ton-provider:", "provider://", "provider:", "ton://"} {
 		if strings.HasPrefix(strings.ToLower(s), prefix) {
 			s = s[len(prefix):]
 			break
@@ -210,7 +210,9 @@ func (c *Client) pinTONProviders(ctx context.Context, opts PinOptions, bagID str
 			}
 
 			start := time.Now()
-			ratesResp, err := tr.GetStorageRates(ctx, keyBytes, uint64(totalSize))
+			probeCtx, cancel := context.WithTimeout(ctx, c.probeTimeout())
+			ratesResp, err := tr.GetStorageRates(probeCtx, keyBytes, uint64(totalSize))
+			cancel()
 			latency := time.Since(start).Milliseconds()
 
 			p := ProbedProvider{
@@ -304,6 +306,16 @@ func (c *Client) pinTONProviders(ctx context.Context, opts PinOptions, bagID str
 	if len(eligible) < replicas {
 		for _, e := range eligible {
 			result.Selected = append(result.Selected, e.probed.URL)
+		}
+		firstReason := ""
+		for _, p := range probed {
+			if !p.Eligible && p.Reason != "" {
+				firstReason = p.Reason
+				break
+			}
+		}
+		if firstReason != "" {
+			return result, fmt.Errorf("insufficient eligible TON Storage providers: found %d, need %d (first probe error: %s)", len(eligible), replicas, firstReason)
 		}
 		return result, fmt.Errorf("insufficient eligible TON Storage providers: found %d, need %d", len(eligible), replicas)
 	}
@@ -526,7 +538,9 @@ func (c *Client) checkTONLeaseHealth(
 	}
 
 	start := time.Now()
-	info, err := tr.RequestStorageInfo(ctx, keyBytes, contractAddr, proofByte)
+	probeCtx, cancel := context.WithTimeout(ctx, c.probeTimeout())
+	info, err := tr.RequestStorageInfo(probeCtx, keyBytes, contractAddr, proofByte)
+	cancel()
 	lh.LatencyMs = time.Since(start).Milliseconds()
 	if err != nil {
 		lh.Error = err.Error()
@@ -615,6 +629,13 @@ func verifyTONStorageProofBranch(rootHash []byte, fileSize uint64, pieceSize uin
 		return errors.New("proof leaf does not contain 256-bit hash")
 	}
 	return nil
+}
+
+func (c *Client) probeTimeout() time.Duration {
+	if c != nil && c.HTTPClient != nil && c.HTTPClient.Timeout > 0 {
+		return c.HTTPClient.Timeout
+	}
+	return DefaultTimeout
 }
 
 func boolStatus(avail bool) string {

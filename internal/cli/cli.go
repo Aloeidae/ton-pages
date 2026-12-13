@@ -22,8 +22,10 @@ import (
 )
 
 var (
-	newSeedRunner   = seeder.NewRunner
-	newPinnerClient = pinner.NewClient
+	newSeedRunner     = seeder.NewRunner
+	newPinnerClient   = pinner.NewClient
+	discoverProviders = pinner.DiscoverProviders
+	resolveOnChainDNS = dns.ResolveOnChain
 )
 
 const Version = "0.2.0"
@@ -45,6 +47,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = runPreview(ctx, rest, stdout, stderr)
 	case "seed":
 		err = runSeed(ctx, rest, stdout, stderr)
+	case "providers":
+		err = runProviders(ctx, rest, stdout, stderr)
 	case "pin":
 		err = runPin(ctx, rest, stdout, stderr)
 	case "dns-update":
@@ -95,6 +99,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  pack        Pack a static site into a real TON Storage bag or verify one")
 	fmt.Fprintln(w, "  preview     Serve a packed TON Storage bag locally with redirects and SPA routing")
 	fmt.Fprintln(w, "  seed        Seed a packed TON Storage bag over ADNL/DHT until synced or duration ends")
+	fmt.Fprintln(w, "  providers   Discover live mainnet TON Storage providers from mytonprovider.org")
 	fmt.Fprintln(w, "  pin         Pin a bag via TON Storage providers (ADNL/RLDP) or HTTP gateways")
 	fmt.Fprintln(w, "  dns-update  Build TEP-81 TON DNS and optional PagesRegistry update payloads")
 	fmt.Fprintln(w, "  deploy      Run pack, pin, release recording, DNS update, and live verification")
@@ -208,7 +213,10 @@ func runSeed(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	globalConfig := fs.String("global-config", "", "TON global.config.json URL or file path (defaults to mainnet)")
 	duration := fs.Duration("duration", seeder.DefaultDuration, "maximum seeding duration")
 	untilSynced := fs.Bool("until-synced", false, "poll providers until min-replicas report 100% synced, then exit")
-	providersRaw := fs.String("providers", "", "comma-separated provider keys or HTTP gateway URLs to poll when --until-synced is set")
+	providersRaw := fs.String("providers", "", "comma-separated provider keys, HTTP gateway URLs, or 'auto' to poll when --until-synced is set")
+	autoProviders := fs.Bool("auto-providers", false, "automatically discover live mainnet TON Storage providers")
+	registry := fs.String("registry", pinner.DefaultProviderRegistryURL, "provider discovery registry API URL")
+	minUptime := fs.Float64("min-uptime", pinner.DefaultDiscoverMinUptime, "minimum provider uptime percentage for auto discovery")
 	statePath := fs.String("state", filepath.Join(".ton-pages", "state.json"), "optional state.json path for contract address lookup")
 	minReplicas := fs.Int("min-replicas", seeder.DefaultMinReplicas, "minimum synced providers required for --until-synced")
 	pollInterval := fs.Duration("poll-interval", seeder.DefaultPollInterval, "provider status poll interval when --until-synced is set")
@@ -222,6 +230,11 @@ func runSeed(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return errors.New("--bag is required")
 	}
 
+	providers, err := resolveProvidersArg(ctx, *providersRaw, *autoProviders, *minReplicas, *registry, *minUptime, *timeout)
+	if err != nil {
+		return err
+	}
+
 	runner := newSeedRunner()
 	res, err := runner.Run(ctx, seeder.Options{
 		BagDir:       *bagDir,
@@ -229,7 +242,7 @@ func runSeed(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		GlobalConfig: *globalConfig,
 		Duration:     *duration,
 		UntilSynced:  *untilSynced,
-		Providers:    splitCSV(*providersRaw),
+		Providers:    providers,
 		StatePath:    *statePath,
 		MinReplicas:  *minReplicas,
 		PollInterval: *pollInterval,
@@ -256,12 +269,79 @@ func runSeed(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	return err
 }
 
+func runProviders(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("providers", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	limit := fs.Int("limit", pinner.DefaultDiscoverLimit, "maximum number of providers to return")
+	minUptime := fs.Float64("min-uptime", pinner.DefaultDiscoverMinUptime, "minimum provider uptime percentage")
+	minFreeGB := fs.Float64("min-free-gb", 0, "minimum free storage space in GB")
+	registry := fs.String("registry", pinner.DefaultProviderRegistryURL, "provider discovery registry API URL")
+	format := fs.String("format", "table", "output format: table, csv, or json")
+	timeout := fs.Duration("timeout", pinner.DefaultDiscoverTimeout, "registry HTTP request timeout")
+	jsonOut := fs.Bool("json", false, "output JSON (shorthand for --format json)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	outFormat := strings.ToLower(strings.TrimSpace(*format))
+	if *jsonOut {
+		outFormat = "json"
+	}
+	switch outFormat {
+	case "table", "csv", "json":
+	default:
+		return fmt.Errorf("invalid --format %q: expected table, csv, or json", *format)
+	}
+
+	providers, err := discoverProviders(ctx, pinner.DiscoverOptions{
+		RegistryURL: *registry,
+		Limit:       *limit,
+		MinUptime:   *minUptime,
+		MinFreeGB:   *minFreeGB,
+		Timeout:     *timeout,
+	})
+	if err != nil {
+		return err
+	}
+
+	switch outFormat {
+	case "json":
+		return writeJSON(stdout, providers)
+	case "csv":
+		fmt.Fprintln(stdout, pinner.FormatProvidersCSV(providers))
+		return nil
+	default:
+		if len(providers) == 0 {
+			fmt.Fprintln(stdout, "No eligible TON Storage providers found.")
+			return nil
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintf(tw, "URI\tLOCATION\tUPTIME\tRATING\tFREE (GB)\tPRICE (NANOTON)\n")
+		for _, p := range providers {
+			fmt.Fprintf(tw, "%s\t%s\t%.2f%%\t%.2f\t%.1f\t%d\n",
+				p.URI,
+				p.LocationLabel(),
+				p.Uptime,
+				p.Rating,
+				p.FreeSpaceGB,
+				p.PriceNanoton,
+			)
+		}
+		return tw.Flush()
+	}
+}
+
 func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	bagRef := fs.String("bag", "", "bagId (64 hex chars) or path to packed bag directory")
-	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider keys (64-hex or provider:<hex>) or HTTP gateway URLs")
+	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider URIs (ton://<hex>, provider:<hex>), HTTP gateway URLs, or 'auto'")
+	autoProviders := fs.Bool("auto-providers", false, "automatically discover live mainnet TON Storage providers")
+	registry := fs.String("registry", pinner.DefaultProviderRegistryURL, "provider discovery registry API URL")
+	minUptime := fs.Float64("min-uptime", pinner.DefaultDiscoverMinUptime, "minimum provider uptime percentage for auto discovery")
 	replicas := fs.Int("replicas", pinner.DefaultReplicas, "required independent replicas")
 	maxPrice := fs.Uint64("max-price-nanoton", 0, "maximum lease price per provider in nanoton (0 = unlimited)")
 	leaseDays := fs.Int("lease-days", pinner.DefaultLeaseDays, "storage lease duration in days")
@@ -279,9 +359,12 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if strings.TrimSpace(*bagRef) == "" {
 		return errors.New("--bag is required")
 	}
-	providers := splitCSV(*providersRaw)
+	providers, err := resolveProvidersArg(ctx, *providersRaw, *autoProviders, *replicas, *registry, *minUptime, *timeout)
+	if err != nil {
+		return err
+	}
 	if len(providers) == 0 {
-		return errors.New("--providers is required")
+		return errors.New("--providers is required (or pass --providers auto)")
 	}
 
 	bagID, bagDir, manifest, err := resolveBagInput(*bagRef)
@@ -299,7 +382,7 @@ func runPin(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		rootHash = manifest.RootHash
 	}
 
-	client := pinner.NewClient(*timeout)
+	client := newPinnerClient(*timeout)
 	res, pinErr := client.Pin(ctx, pinner.PinOptions{
 		BagID:           bagID,
 		BagDir:          bagDir,
@@ -411,7 +494,7 @@ func runDNSUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 	var onChain *dns.ResolvedDomain
 	if strings.TrimSpace(*globalConfig) != "" || strings.TrimSpace(*liteserver) != "" {
-		onChain, err = dns.ResolveOnChain(ctx, *domain, dns.ResolveOptions{
+		onChain, err = resolveOnChainDNS(ctx, *domain, dns.ResolveOptions{
 			GlobalConfig: *globalConfig,
 			Liteserver:   *liteserver,
 			Timeout:      *timeout,
@@ -472,7 +555,10 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	chunkSize := fs.Int64("chunk-size", bag.DefaultChunkSize, "TON Storage piece size in bytes")
 	spa := fs.Bool("spa", false, "enable SPA fallback routing to index.html")
 	includeDotfiles := fs.Bool("include-dotfiles", false, "include dotfiles except .git")
-	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider keys or HTTP gateway URLs")
+	providersRaw := fs.String("providers", "", "comma-separated TON Storage provider URIs, HTTP gateway URLs, or 'auto'")
+	autoProviders := fs.Bool("auto-providers", false, "automatically discover live mainnet TON Storage providers")
+	registry := fs.String("registry", pinner.DefaultProviderRegistryURL, "provider discovery registry API URL")
+	minUptime := fs.Float64("min-uptime", pinner.DefaultDiscoverMinUptime, "minimum provider uptime percentage for auto discovery")
 	replicas := fs.Int("replicas", 2, "minimum storage replicas")
 	maxPrice := fs.Uint64("max-price-nanoton", 0, "maximum lease price per provider in nanoton")
 	leaseDays := fs.Int("lease-days", pinner.DefaultLeaseDays, "storage lease duration in days")
@@ -519,9 +605,12 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 
-	providers := splitCSV(*providersRaw)
+	providers, err := resolveProvidersArg(ctx, *providersRaw, *autoProviders, *replicas, *registry, *minUptime, *timeout)
+	if err != nil {
+		return err
+	}
 	if len(providers) == 0 && !*dryRun && *replicas > 0 {
-		return errors.New("--providers is required (or pass --dry-run)")
+		return errors.New("--providers is required (or pass --providers auto or --dry-run)")
 	}
 
 	var pinRes *pinner.PinResult
@@ -569,6 +658,18 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 	}
 
+	var onChain *dns.ResolvedDomain
+	if strings.TrimSpace(*dnsAddr) == "" && (strings.TrimSpace(*globalConfig) != "" || strings.TrimSpace(*liteserver) != "") {
+		onChain, err = resolveOnChainDNS(ctx, domain, dns.ResolveOptions{
+			GlobalConfig: *globalConfig,
+			Liteserver:   *liteserver,
+			Timeout:      *timeout,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	dnsPlan, err := dns.BuildUpdatePlan(dns.UpdateOptions{
 		Domain:            domain,
 		BagID:             manifest.BagID,
@@ -577,6 +678,7 @@ func runDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		RegistryAddress:   *registryAddr,
 		WalletVersion:     *walletVer,
 		IncludeTonConnect: *tonConnect,
+		OnChain:           onChain,
 	})
 	if err != nil {
 		return err
@@ -1030,6 +1132,7 @@ func resolveBagInput(ref string) (bagID string, bagDir string, manifest *bag.Man
 func printDNSPlan(w io.Writer, plan *dns.UpdatePlan) {
 	fmt.Fprintf(w, "Domain:             %s\n", plan.Domain)
 	fmt.Fprintf(w, "Domain Hash:        %s\n", plan.DomainHash)
+	fmt.Fprintf(w, "DNS Address:        %s\n", plan.DNSAddress)
 	fmt.Fprintf(w, "Bag ID:             %s\n", plan.BagID)
 	fmt.Fprintf(w, "Wallet Version:     %s\n", plan.WalletVersion)
 	if plan.OnChain != nil {
@@ -1117,6 +1220,35 @@ func writeJSON(w io.Writer, v any) error {
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
+}
+
+func resolveProvidersArg(
+	ctx context.Context,
+	rawProviders string,
+	autoFlag bool,
+	replicas int,
+	registryURL string,
+	minUptime float64,
+	timeout time.Duration,
+) ([]string, error) {
+	if autoFlag || pinner.IsAutoProvidersSpec(rawProviders) {
+		limit := pinner.AutoCandidateCount(replicas)
+		discovered, err := discoverProviders(ctx, pinner.DiscoverOptions{
+			RegistryURL: registryURL,
+			Limit:       limit,
+			MinUptime:   minUptime,
+			Timeout:     timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("auto-discover storage providers: %w", err)
+		}
+		uris := pinner.ProviderURIs(discovered)
+		if len(uris) == 0 {
+			return nil, pinner.ErrNoDiscoveredProviders
+		}
+		return uris, nil
+	}
+	return splitCSV(rawProviders), nil
 }
 
 func splitCSV(raw string) []string {
